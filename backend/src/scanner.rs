@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::Utc;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::cache::{CacheScope, CacheStore, CachedRepoScan};
+use crate::cache::{CacheScope, CacheStore, CachedRepoScan, ScanLease};
 use crate::detector::{demo_profile_result, detect_technologies, select_manifest_paths};
 use crate::error::AppError;
 use crate::github::GitHubClient;
@@ -31,12 +31,10 @@ impl ScanContext {
             return self.run_demo_scan(options, &tx).await;
         }
 
-        let scan_started_ms = Utc::now().timestamp_millis();
-        if bypass_repo_cache && matches!(scope, CacheScope::Public) {
-            let _ = self
-                .cache
-                .invalidate_public_profiles(username, scan_started_ms);
-        }
+        let lease = Arc::new(
+            self.cache
+                .begin_scan(username, &scope, options, bypass_repo_cache),
+        );
 
         let is_self_private = matches!(scope, CacheScope::PrivateOwner(_));
         let _ = tx
@@ -84,14 +82,9 @@ impl ScanContext {
                 scope: scope_label(&scope),
                 demo: false,
             };
-            self.cache.set_profile_monotonic(
-                username,
-                &scope,
-                options,
-                &empty_result,
-                scan_started_ms,
-                store_now.timestamp(),
-            )?;
+            let _ =
+                self.cache
+                    .set_profile_with_lease(&lease, &empty_result, store_now.timestamp())?;
             let _ = tx
                 .send(ScanSseEvent::Done(Box::new(empty_result.clone())))
                 .await;
@@ -110,11 +103,8 @@ impl ScanContext {
             let tx_task = tx.clone();
             let owner = username.to_string();
             let token_task = token.clone();
-            let repo_scope = if repo.private {
-                scope.clone()
-            } else {
-                CacheScope::Public
-            };
+            let repo_scope = scope.clone();
+            let lease_task = Arc::clone(&lease);
 
             let handle = tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
@@ -137,6 +127,7 @@ impl ScanContext {
                     &owner,
                     &repo,
                     &repo_scope,
+                    &lease_task,
                     token_task.as_deref(),
                     bypass_repo_cache,
                     &tx_task,
@@ -205,17 +196,12 @@ impl ScanContext {
             demo: false,
         };
 
-        // Public refresh already invalidated stale snapshots up front independently of completeness.
-        // Only write a fresh snapshot when every repository completed without fetch errors.
+        // Only publish the requested variant when every repository completed without fetch errors.
+        // Older scans or scans superseded by an owner withdrawal are fenced by `lease`.
         if !any_incomplete {
-            self.cache.set_profile_monotonic(
-                username,
-                &scope,
-                options,
-                &final_result,
-                scan_started_ms,
-                store_now.timestamp(),
-            )?;
+            let _ =
+                self.cache
+                    .set_profile_with_lease(&lease, &final_result, store_now.timestamp())?;
         }
 
         let _ = tx
@@ -275,6 +261,7 @@ async fn scan_single_repo(
     owner: &str,
     repo: &GitHubRepoSummary,
     scope: &CacheScope,
+    lease: &ScanLease,
     token: Option<&str>,
     bypass_repo_cache: bool,
     tx: &mpsc::Sender<ScanSseEvent>,
@@ -362,10 +349,9 @@ async fn scan_single_repo(
     // Only persist to repo cache when tree and manifest fetches completed cleanly.
     if fetch_error.is_none() {
         let store_ts = Utc::now().timestamp();
-        let _ = cache.set_repo(
-            owner,
+        let _ = cache.set_repo_with_lease(
+            lease,
             &repo.name,
-            scope,
             cache_ref,
             &CachedRepoScan {
                 languages: languages.clone(),

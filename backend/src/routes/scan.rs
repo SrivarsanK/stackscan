@@ -9,6 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use serde::Deserialize;
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,7 +20,7 @@ use crate::error::AppError;
 use crate::models::{ScanOptions, ScanSseEvent};
 use crate::routes::AppState;
 use crate::scanner::ScanContext;
-use crate::validation::{clamp_repo_limit, validate_username};
+use crate::validation::{clamp_repo_limit, validate_same_origin_post, validate_username};
 
 #[derive(Debug, Deserialize)]
 pub struct ScanQuery {
@@ -101,6 +102,50 @@ pub async fn get_profile(
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
+    );
+    Ok(resp)
+}
+
+/// Owner-authorized withdrawal of all public profile and repo cache snapshots for `{username}`.
+pub async fn invalidate_profile(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(raw_username): Path<String>,
+) -> Result<Response, AppError> {
+    let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
+    if let Err(retry_after) = state.api_limiter.check(ip) {
+        return Ok(rate_limited_response(retry_after));
+    }
+
+    validate_same_origin_post(&headers, &state.config.public_base_url)?;
+    let username = validate_username(&raw_username)?;
+
+    let Some(session) = state.resolve_session(&headers)? else {
+        return Err(AppError::Unauthorized(
+            "Authentication with a valid signed session is required to withdraw public cache snapshots."
+                .to_string(),
+        ));
+    };
+
+    if !session.login.eq_ignore_ascii_case(username) {
+        return Err(AppError::Forbidden(
+            "Public cache withdrawal is restricted to the authenticated account owner.".to_string(),
+        ));
+    }
+
+    // Propagate SQLite invalidation errors so callers never observe a false-positive withdrawal.
+    let counts = state.cache.invalidate_public_profiles(username)?;
+    let mut resp = Json(json!({
+        "invalidated": true,
+        "username": username,
+        "deleted_profiles": counts.deleted_profiles,
+        "deleted_repos": counts.deleted_repos,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
     );
     Ok(resp)
 }

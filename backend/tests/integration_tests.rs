@@ -34,6 +34,7 @@ struct MockGitHub {
     oauth_login: String,
     oauth_has_private_scope: bool,
     fail_tree_fetch: AtomicBool,
+    unknown_user: AtomicBool,
 }
 
 impl MockGitHub {
@@ -47,6 +48,7 @@ impl MockGitHub {
             oauth_login: "alice".to_string(),
             oauth_has_private_scope: true,
             fail_tree_fetch: AtomicBool::new(false),
+            unknown_user: AtomicBool::new(false),
         }
     }
 }
@@ -58,6 +60,11 @@ impl GitHubClient for MockGitHub {
         username: &str,
         _token: Option<&str>,
     ) -> Result<GitHubProfile, AppError> {
+        if self.unknown_user.load(Ordering::SeqCst) {
+            return Err(AppError::NotFound(format!(
+                "GitHub user '{username}' was not found."
+            )));
+        }
         Ok(GitHubProfile {
             login: username.to_string(),
             name: Some(format!("{username} Dev")),
@@ -1077,43 +1084,32 @@ async fn badge_if_none_match_supports_weak_etag_list_and_wildcard() {
 }
 
 #[tokio::test]
-async fn failing_public_refresh_still_invalidates_stale_public_snapshot() {
+async fn public_refresh_preserves_unrelated_variants_and_owner_invalidate_withdraws_all() {
     let mock = Arc::new(MockGitHub::new(2, 0));
     let (app, state) = build_test_app(test_config(2, 100), Arc::clone(&mock));
 
-    // Seed an existing public snapshot for octocat
-    let initial = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/scan?username=octocat")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(initial.status(), StatusCode::OK);
-    let _ = body_text(initial).await;
+    // 1. Seed TWO distinct public option variants for alice: default and forks=true
+    for uri in [
+        "/api/scan?username=alice",
+        "/api/scan?username=alice&forks=true",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_text(resp).await;
+    }
+    assert_eq!(state.cache.active_fence_entries(), 0);
 
-    let cached_before = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/profile/octocat")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(cached_before.status(), StatusCode::OK);
-
-    // Trigger public refresh while GitHub tree fetch fails -> stale snapshot MUST be invalidated
+    // 2. Unauthenticated failing refresh on forks=true MUST NOT evict default OR forks=true!
     mock.fail_tree_fetch.store(true, Ordering::SeqCst);
     let failing_refresh = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/scan?username=octocat&refresh=true")
+                .uri("/api/scan?username=alice&forks=true&refresh=true")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1122,19 +1118,173 @@ async fn failing_public_refresh_still_invalidates_stale_public_snapshot() {
     assert_eq!(failing_refresh.status(), StatusCode::OK);
     let _ = body_text(failing_refresh).await;
 
-    let cached_after = app
+    for check_uri in ["/api/profile/alice", "/api/profile/alice?forks=true"] {
+        let cached = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(check_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cached.status(),
+            StatusCode::OK,
+            "public refresh failure must not evict cached {check_uri}"
+        );
+    }
+
+    // 3. Unrecognized handle on public refresh allocates zero lingering fence entries
+    mock.fail_tree_fetch.store(false, Ordering::SeqCst);
+    mock.unknown_user.store(true, Ordering::SeqCst);
+    let unknown_scan = app
+        .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/profile/octocat")
+                .uri("/api/scan?username=does-not-exist-404&refresh=true")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(cached_after.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unknown_scan.status(), StatusCode::OK);
+    let unknown_sse = body_text(unknown_scan).await;
+    assert!(unknown_sse.contains("event: error"));
+    assert_eq!(state.cache.active_fence_entries(), 0);
+    mock.unknown_user.store(false, Ordering::SeqCst);
 
-    // Also verify a repo-scoped session token is never attached to public-scope publication
+    // 4. Owner withdrawal endpoint security gates: GET=405, cross-site=403, unauth=401, wrong user=403
+    let get_inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/profile/alice/invalidate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_inv.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let csrf_inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_inv.status(), StatusCode::FORBIDDEN);
+
+    let unauth_inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_inv.status(), StatusCode::UNAUTHORIZED);
+
     let exp = Utc::now().timestamp() + 3600;
+    state
+        .cache
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "bob_inv_sess".to_string(),
+                login: "bob".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: false,
+                access_token: "gho_bob".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let bob_cookie = sign_session_token(&state.config.session_secret, "bob_inv_sess", exp).unwrap();
+    let wrong_owner_inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={bob_cookie}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_owner_inv.status(), StatusCode::FORBIDDEN);
+
+    // 5. Authenticated owner (minimal read:user scope) withdraws ALL public variants atomically
+    state
+        .cache
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "alice_inv_sess".to_string(),
+                login: "alice".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: false,
+                access_token: "gho_alice_read_user".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let alice_cookie =
+        sign_session_token(&state.config.session_secret, "alice_inv_sess", exp).unwrap();
+    let ok_inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={alice_cookie}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_inv.status(), StatusCode::OK);
+    let inv_json: Value = serde_json::from_str(&body_text(ok_inv).await).unwrap();
+    assert_eq!(inv_json["invalidated"], true);
+    assert_eq!(inv_json["deleted_profiles"], 2);
+    assert_eq!(state.cache.active_fence_entries(), 0);
+
+    for check_uri in ["/api/profile/alice", "/api/profile/alice?forks=true"] {
+        let cleared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(check_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::NOT_FOUND);
+    }
+
+    // 6. Repo-scoped session token is never attached to public-scope publication
     state
         .cache
         .save_session(
@@ -1149,15 +1299,100 @@ async fn failing_public_refresh_still_invalidates_stale_public_snapshot() {
             Utc::now().timestamp(),
         )
         .unwrap();
-    let cookie = sign_session_token(&state.config.session_secret, "priv_tok_sess", exp).unwrap();
+    let priv_cookie =
+        sign_session_token(&state.config.session_secret, "priv_tok_sess", exp).unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         header::COOKIE,
-        axum::http::HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={cookie}")).unwrap(),
+        axum::http::HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={priv_cookie}")).unwrap(),
     );
     let (scope, pub_tok) = state
         .authorize_scan_scope("alice", false, &headers)
         .unwrap();
     assert_eq!(scope, CacheScope::Public);
     assert!(pub_tok.is_none());
+}
+
+#[tokio::test]
+async fn owner_invalidate_fences_concurrent_inflight_public_scan_over_http() {
+    let mock = Arc::new(MockGitHub::new(2, 150));
+    let (app, state) = build_test_app(test_config(2, 100), Arc::clone(&mock));
+
+    let exp = Utc::now().timestamp() + 3600;
+    state
+        .cache
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "alice_concurrent_inv".to_string(),
+                login: "alice".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: false,
+                access_token: "gho_alice_min".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let alice_cookie =
+        sign_session_token(&state.config.session_secret, "alice_concurrent_inv", exp).unwrap();
+
+    // Start a public scan in the background
+    let app_scan = app.clone();
+    let scan_task = tokio::spawn(async move {
+        let resp = app_scan
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?username=alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_text(resp).await
+    });
+
+    // Wait deterministically until the background scan has acquired its lease
+    for _ in 0..200 {
+        if state.cache.active_fence_entries() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(state.cache.active_fence_entries(), 1);
+
+    // Owner triggers public cache withdrawal while the scan is in flight
+    let inv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={alice_cookie}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), StatusCode::OK);
+
+    // Background scan finishes streaming `done`, but MUST NOT have republished to SQLite cache
+    let sse = scan_task.await.unwrap();
+    assert!(sse.contains("event: done"));
+    assert_eq!(state.cache.active_fence_entries(), 0);
+
+    let after = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/alice")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::NOT_FOUND);
 }

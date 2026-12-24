@@ -171,6 +171,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/scan", get(scan::scan_sse))
         .route("/api/profile/{username}", get(scan::get_profile))
+        .route(
+            "/api/profile/{username}/invalidate",
+            post(scan::invalidate_profile),
+        )
         .route("/api/badge/{target}", get(badge::get_badge))
         .fallback_service(static_service)
         .layer(middleware::from_fn(security_headers_middleware))

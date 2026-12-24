@@ -322,7 +322,7 @@ export function initProfilePage(): void {
       el(
         'p',
         'badge-subtitle',
-        'Add your live tech stack card to your GitHub Profile README. Badges read public cached snapshots (revalidated every 5 min; use Rescan to invalidate origin snapshots immediately).'
+        'Add your live tech stack card to your GitHub Profile README. Badges read public cached snapshots (revalidated every 5 min); Rescan refreshes this view, and signed-in owners can clear all public snapshots.'
       )
     );
     badgeHeader.appendChild(badgeTitleWrap);
@@ -343,6 +343,77 @@ export function initProfilePage(): void {
     copyBadgeBtn.type = 'button';
 
     badgeControls.append(styleSelect, themeSelect, copyBadgeBtn);
+
+    let ownerClearBtnAttached = false;
+    const maybeAttachOwnerClearBtn = (
+      auth:
+        | {
+            authenticated: boolean;
+            user: { login: string } | null;
+          }
+        | undefined
+    ): void => {
+      if (
+        ownerClearBtnAttached ||
+        data.demo ||
+        !auth?.authenticated ||
+        !auth.user ||
+        auth.user.login.toLowerCase() !== data.profile.login.toLowerCase()
+      ) {
+        return;
+      }
+      ownerClearBtnAttached = true;
+      const clearBtn = el('button', 'btn btn-secondary', 'Clear Public Cache');
+      clearBtn.type = 'button';
+      clearBtn.addEventListener('click', async () => {
+        clearBtn.disabled = true;
+        clearBtn.textContent = 'Clearing...';
+        try {
+          const resp = await fetch(
+            `/api/profile/${encodeURIComponent(data.profile.login)}/invalidate`,
+            {
+              method: 'POST',
+              credentials: 'same-origin',
+            }
+          );
+          if (!resp.ok) {
+            clearBtn.disabled = false;
+            clearBtn.textContent = 'Retry Clear Cache';
+            return;
+          }
+          clearBtn.textContent = 'Public Cache Cleared';
+          setTimeout(() => {
+            clearBtn.disabled = false;
+            clearBtn.textContent = 'Clear Public Cache';
+          }, 2500);
+        } catch {
+          clearBtn.disabled = false;
+          clearBtn.textContent = 'Retry Clear Cache';
+        }
+      });
+      badgeControls.appendChild(clearBtn);
+    };
+
+    const currentAuth = (
+      window as Window & {
+        __stackscanAuth?: { authenticated: boolean; user: { login: string } | null };
+      }
+    ).__stackscanAuth;
+    maybeAttachOwnerClearBtn(currentAuth);
+    if (!ownerClearBtnAttached) {
+      window.addEventListener(
+        'stackscan:auth',
+        (ev: Event) => {
+          const custom = ev as CustomEvent<{
+            authenticated: boolean;
+            user: { login: string } | null;
+          }>;
+          maybeAttachOwnerClearBtn(custom.detail);
+        },
+        { once: true }
+      );
+    }
+
     badgeHeader.appendChild(badgeControls);
     badgeSection.appendChild(badgeHeader);
 

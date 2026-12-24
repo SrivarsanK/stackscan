@@ -33,10 +33,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &config.database_path,
         config.cache_ttl_secs,
     )?);
-    if let Ok(purged) = cache.purge_expired_sessions(chrono::Utc::now().timestamp())
+    let startup_now = chrono::Utc::now().timestamp();
+    if let Ok(purged) = cache.purge_expired_sessions(startup_now)
         && purged > 0
     {
         info!(purged, "Purged expired sessions on startup");
+    }
+    if let Ok((profiles, repos)) = cache.purge_expired_cache(startup_now)
+        && (profiles > 0 || repos > 0)
+    {
+        info!(profiles, repos, "Purged expired cache snapshots on startup");
     }
 
     let cleanup_cache = Arc::clone(&cache);
@@ -45,7 +51,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         interval.tick().await;
         loop {
             interval.tick().await;
-            let _ = cleanup_cache.purge_expired_sessions(chrono::Utc::now().timestamp());
+            let now = chrono::Utc::now().timestamp();
+            let _ = cleanup_cache.purge_expired_sessions(now);
+            let _ = cleanup_cache.purge_expired_cache(now);
         }
     });
 

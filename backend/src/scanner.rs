@@ -31,6 +31,13 @@ impl ScanContext {
             return self.run_demo_scan(options, &tx).await;
         }
 
+        let scan_started_ms = Utc::now().timestamp_millis();
+        if bypass_repo_cache && matches!(scope, CacheScope::Public) {
+            let _ = self
+                .cache
+                .invalidate_public_profiles(username, scan_started_ms);
+        }
+
         let is_self_private = matches!(scope, CacheScope::PrivateOwner(_));
         let _ = tx
             .send(ScanSseEvent::Status {
@@ -77,14 +84,12 @@ impl ScanContext {
                 scope: scope_label(&scope),
                 demo: false,
             };
-            if bypass_repo_cache && matches!(scope, CacheScope::Public) {
-                let _ = self.cache.invalidate_public_profiles(username);
-            }
-            self.cache.set_profile(
+            self.cache.set_profile_monotonic(
                 username,
                 &scope,
                 options,
                 &empty_result,
+                scan_started_ms,
                 store_now.timestamp(),
             )?;
             let _ = tx
@@ -200,16 +205,15 @@ impl ScanContext {
             demo: false,
         };
 
-        // Never cache incomplete profile scans whose tree/manifest fetches failed.
+        // Public refresh already invalidated stale snapshots up front independently of completeness.
+        // Only write a fresh snapshot when every repository completed without fetch errors.
         if !any_incomplete {
-            if bypass_repo_cache && matches!(scope, CacheScope::Public) {
-                let _ = self.cache.invalidate_public_profiles(username);
-            }
-            self.cache.set_profile(
+            self.cache.set_profile_monotonic(
                 username,
                 &scope,
                 options,
                 &final_result,
+                scan_started_ms,
                 store_now.timestamp(),
             )?;
         }

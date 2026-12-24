@@ -1075,3 +1075,89 @@ async fn badge_if_none_match_supports_weak_etag_list_and_wildcard() {
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     }
 }
+
+#[tokio::test]
+async fn failing_public_refresh_still_invalidates_stale_public_snapshot() {
+    let mock = Arc::new(MockGitHub::new(2, 0));
+    let (app, state) = build_test_app(test_config(2, 100), Arc::clone(&mock));
+
+    // Seed an existing public snapshot for octocat
+    let initial = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    let _ = body_text(initial).await;
+
+    let cached_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_before.status(), StatusCode::OK);
+
+    // Trigger public refresh while GitHub tree fetch fails -> stale snapshot MUST be invalidated
+    mock.fail_tree_fetch.store(true, Ordering::SeqCst);
+    let failing_refresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat&refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failing_refresh.status(), StatusCode::OK);
+    let _ = body_text(failing_refresh).await;
+
+    let cached_after = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_after.status(), StatusCode::NOT_FOUND);
+
+    // Also verify a repo-scoped session token is never attached to public-scope publication
+    let exp = Utc::now().timestamp() + 3600;
+    state
+        .cache
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "priv_tok_sess".to_string(),
+                login: "alice".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: true,
+                access_token: "gho_private_scope_tok".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let cookie = sign_session_token(&state.config.session_secret, "priv_tok_sess", exp).unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={cookie}")).unwrap(),
+    );
+    let (scope, pub_tok) = state
+        .authorize_scan_scope("alice", false, &headers)
+        .unwrap();
+    assert_eq!(scope, CacheScope::Public);
+    assert!(pub_tok.is_none());
+}

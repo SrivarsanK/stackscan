@@ -62,7 +62,7 @@ pub async fn get_badge(
         let demo = demo_profile_result(Utc::now().timestamp_millis());
         (
             render_profile_badge(&demo, theme, style),
-            "public, max-age=3600, stale-while-revalidate=86400",
+            "public, max-age=300, must-revalidate",
         )
     } else if let Some(public_profile) =
         state.cache.get_latest_public_profile(username, now_secs)?
@@ -70,12 +70,12 @@ pub async fn get_badge(
         // Strictly public scope only: private repo scans never appear on public badges.
         (
             render_profile_badge(&public_profile, theme, style),
-            "public, max-age=3600, stale-while-revalidate=86400",
+            "public, max-age=300, must-revalidate",
         )
     } else {
         (
             render_unscanned_badge(username, theme, style),
-            "public, max-age=300",
+            "public, max-age=120, must-revalidate",
         )
     };
 

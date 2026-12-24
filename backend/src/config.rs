@@ -214,11 +214,16 @@ pub fn parse_dotenv_str(content: &str) -> HashMap<String, String> {
 }
 
 fn unquote_env_value(val: &str) -> String {
-    if val.len() >= 2
-        && ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-    {
-        return val[1..val.len() - 1].to_string();
+    let mut chars = val.chars();
+    if let Some(quote) = chars.next().filter(|&c| c == '"' || c == '\'') {
+        let mut out = String::new();
+        for ch in chars {
+            if ch == quote {
+                return out;
+            }
+            out.push(ch);
+        }
+        return out;
     }
     val.split(" #").next().unwrap_or(val).trim().to_string()
 }
@@ -232,17 +237,29 @@ fn load_dotenv_fallback(paths: &[&Path]) -> HashMap<String, String> {
     HashMap::new()
 }
 
-fn get_non_empty(key: &str, dotenv: &HashMap<String, String>) -> Option<String> {
-    if let Ok(val) = env::var(key) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+fn resolve_env_key<F>(key: &str, dotenv: &HashMap<String, String>, lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Result<String, env::VarError>,
+{
+    match lookup(key) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         }
+        Err(env::VarError::NotPresent) => dotenv
+            .get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        Err(env::VarError::NotUnicode(_)) => None,
     }
-    dotenv
-        .get(key)
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+}
+
+fn get_non_empty(key: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    resolve_env_key(key, dotenv, |k| env::var(k))
 }
 
 fn get_parse<T: std::str::FromStr>(key: &str, dotenv: &HashMap<String, String>) -> Option<T> {
@@ -266,9 +283,9 @@ mod tests {
     fn parses_dotenv_comments_exports_and_quotes() {
         let sample = r#"
 # Comment line
-PORT=9090
-export GITHUB_CLIENT_ID="cid_123"
-GITHUB_CLIENT_SECRET='sec_456'
+PORT="9090" # local port comment
+export GITHUB_CLIENT_ID="cid#123" # keeps hash inside quotes
+GITHUB_CLIENT_SECRET='sec_456' # single-quoted trailing comment
 TRUST_PROXY=true # inline comment
 EMPTY_KEY=
 "#;
@@ -276,7 +293,7 @@ EMPTY_KEY=
         assert_eq!(parsed.get("PORT").map(String::as_str), Some("9090"));
         assert_eq!(
             parsed.get("GITHUB_CLIENT_ID").map(String::as_str),
-            Some("cid_123")
+            Some("cid#123")
         );
         assert_eq!(
             parsed.get("GITHUB_CLIENT_SECRET").map(String::as_str),
@@ -284,6 +301,18 @@ EMPTY_KEY=
         );
         assert_eq!(parsed.get("TRUST_PROXY").map(String::as_str), Some("true"));
         assert_eq!(parsed.get("EMPTY_KEY").map(String::as_str), Some(""));
+
+        // Explicit empty process env var must override .env fallback to None
+        let mut dotenv = HashMap::new();
+        dotenv.insert("GITHUB_PAT".to_string(), "file_token".to_string());
+        assert_eq!(
+            resolve_env_key("GITHUB_PAT", &dotenv, |_| Ok(String::new())),
+            None
+        );
+        assert_eq!(
+            resolve_env_key("GITHUB_PAT", &dotenv, |_| Err(env::VarError::NotPresent)),
+            Some("file_token".to_string())
+        );
     }
 
     #[test]

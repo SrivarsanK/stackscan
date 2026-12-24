@@ -85,6 +85,11 @@ impl CacheStore {
                expires_at INTEGER NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS profile_invalidations (
+               username_lower TEXT PRIMARY KEY,
+               invalidated_at_ms INTEGER NOT NULL
+             );
+
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);",
         )
         .map_err(|e| AppError::Internal(format!("failed to initialize SQLite schema: {e}")))?;
@@ -202,6 +207,26 @@ impl CacheStore {
         result: &ProfileScanResult,
         now_secs: i64,
     ) -> Result<(), AppError> {
+        self.set_profile_monotonic(
+            username,
+            scope,
+            options,
+            result,
+            result.scanned_at,
+            now_secs,
+        )
+    }
+
+    /// Writes a profile snapshot while preventing older scans from republishing after withdrawal.
+    pub fn set_profile_monotonic(
+        &self,
+        username: &str,
+        scope: &CacheScope,
+        options: ScanOptions,
+        result: &ProfileScanResult,
+        scan_started_ms: i64,
+        now_secs: i64,
+    ) -> Result<(), AppError> {
         let conn = self
             .conn
             .lock()
@@ -209,6 +234,21 @@ impl CacheStore {
         let user_key = username.to_ascii_lowercase();
         let scope_key = scope.as_db_key();
         let opt_key = options.options_key();
+
+        if matches!(scope, CacheScope::Public) {
+            let invalidated_at: Option<i64> = conn
+                .query_row(
+                    "SELECT invalidated_at_ms FROM profile_invalidations WHERE username_lower = ?1",
+                    params![user_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("invalidation lookup failed: {e}")))?;
+            if invalidated_at.is_some_and(|inv_ms| inv_ms > scan_started_ms) {
+                return Ok(());
+            }
+        }
+
         let payload_json = serde_json::to_string(result)
             .map_err(|e| AppError::Internal(format!("failed to serialize profile: {e}")))?;
 
@@ -216,7 +256,8 @@ impl CacheStore {
             "INSERT INTO profile_cache (username_lower, scope, options_key, payload_json, scanned_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(username_lower, scope, options_key)
-             DO UPDATE SET payload_json = excluded.payload_json, scanned_at = excluded.scanned_at",
+             DO UPDATE SET payload_json = excluded.payload_json, scanned_at = excluded.scanned_at
+             WHERE excluded.scanned_at >= profile_cache.scanned_at",
             params![user_key, scope_key, opt_key, payload_json, now_secs],
         )
         .map_err(|e| AppError::Internal(format!("failed to save profile cache: {e}")))?;
@@ -304,8 +345,13 @@ impl CacheStore {
         Ok(())
     }
 
-    /// Invalidates all public profile cache snapshots for a username (used during refresh).
-    pub fn invalidate_public_profiles(&self, username: &str) -> Result<(), AppError> {
+    /// Invalidates all public profile cache snapshots for a username and records a monotonic watermark
+    /// so in-flight older scans started before withdrawal cannot republish stale public data.
+    pub fn invalidate_public_profiles(
+        &self,
+        username: &str,
+        invalidated_at_ms: i64,
+    ) -> Result<(), AppError> {
         let conn = self
             .conn
             .lock()
@@ -316,6 +362,14 @@ impl CacheStore {
             params![user_key],
         )
         .map_err(|e| AppError::Internal(format!("failed to invalidate public cache: {e}")))?;
+        conn.execute(
+            "INSERT INTO profile_invalidations (username_lower, invalidated_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(username_lower)
+             DO UPDATE SET invalidated_at_ms = MAX(profile_invalidations.invalidated_at_ms, excluded.invalidated_at_ms)",
+            params![user_key, invalidated_at_ms],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to record invalidation watermark: {e}")))?;
         Ok(())
     }
 
@@ -543,5 +597,51 @@ mod tests {
         // Expired row must already be deleted from SQLite even without looking it up
         assert!(store.get_session("expired_sess", 500).unwrap().is_none());
         assert!(store.get_session("fresh_sess", 2000).unwrap().is_some());
+    }
+
+    #[test]
+    fn older_scan_cannot_republish_after_public_invalidation_watermark() {
+        let store = CacheStore::open(":memory:", 3600).unwrap();
+        let opts = ScanOptions {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+        store.invalidate_public_profiles("alice", 5_000).unwrap();
+        // An older scan started at 4_000ms must NOT republish withdrawn data
+        store
+            .set_profile_monotonic(
+                "alice",
+                &CacheScope::Public,
+                opts,
+                &sample_result("alice", "public"),
+                4_000,
+                1000,
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_profile("alice", &CacheScope::Public, opts, 1005)
+                .unwrap()
+                .is_none()
+        );
+        // A newer scan started at 5_000ms CAN publish
+        store
+            .set_profile_monotonic(
+                "alice",
+                &CacheScope::Public,
+                opts,
+                &sample_result("alice", "public"),
+                5_000,
+                1010,
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_profile("alice", &CacheScope::Public, opts, 1015)
+                .unwrap()
+                .is_some()
+        );
     }
 }

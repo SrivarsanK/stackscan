@@ -83,7 +83,11 @@ impl AppState {
         let session = self.resolve_session(headers)?;
 
         if !include_private {
-            let token = session.map(|s| s.access_token);
+            // Never use a repo-scoped OAuth token for public publication, preventing a repository
+            // that turns private mid-scan from being read via private authority and cached publicly.
+            let token = session
+                .filter(|s| !s.has_private_scope)
+                .map(|s| s.access_token);
             return Ok((CacheScope::Public, token));
         }
 

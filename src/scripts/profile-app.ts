@@ -322,7 +322,7 @@ export function initProfilePage(): void {
       el(
         'p',
         'badge-subtitle',
-        'Add your verified live tech stack card to your GitHub Profile README. Public badges only ever reflect public repositories.'
+        'Add your live tech stack card to your GitHub Profile README. Badges read public cached snapshots (revalidated every 5 min; use Rescan to invalidate origin snapshots immediately).'
       )
     );
     badgeHeader.appendChild(badgeTitleWrap);

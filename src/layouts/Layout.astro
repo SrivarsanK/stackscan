@@ -6,17 +6,7 @@ interface Props {
 	title?: string;
 }
 
-const { title = 'StackScan — GitHub Profile Tech Stack Scanner' } = Astro.props;
-
-const githubUserCookie = Astro.cookies.get('github_user')?.value;
-let user = null;
-if (githubUserCookie) {
-	try {
-		user = JSON.parse(githubUserCookie);
-	} catch (e) {
-		// Ignore parsing issues
-	}
-}
+const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 ---
 
 <!doctype html>
@@ -27,7 +17,7 @@ if (githubUserCookie) {
 		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 		<link rel="icon" href="/favicon.ico" />
 		<meta name="generator" content={Astro.generator} />
-		<meta name="description" content="Aggregate, de-duplicate, and analyze the technologies, frameworks, and languages used across public GitHub repositories." />
+		<meta name="description" content="Aggregate, de-duplicate, and analyze the technologies, frameworks, and languages used across GitHub repositories, with live embeddable README SVG badges." />
 		<title>{title}</title>
 		<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/dist/tabler-icons.min.css" />
 		<script is:inline>
@@ -50,7 +40,7 @@ if (githubUserCookie) {
 						<span class="wordmark-stack">STACK</span><span class="wordmark-divider">//</span><span class="wordmark-scan">SCAN</span>
 					</span>
 				</a>
-				
+
 				<div class="nav-actions">
 					<div class="theme-selector-wrapper">
 						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="palette-icon"><path d="M12 22C17.5228 22 22 17.5228 22 12C22 6.47715 17.5228 2 12 2C6.47715 2 2 6.47715 2 12C2 14.7255 3.09032 17.1962 4.85857 19C5.35624 19.5 5.00287 20.3424 4.31682 20.21C3.21042 19.9965 2 20.5 2 22C2 23 3 22 5 22H12Z"></path><circle cx="7.5" cy="10.5" r="1.5"></circle><circle cx="11.5" cy="7.5" r="1.5"></circle><circle cx="16.5" cy="9.5" r="1.5"></circle><circle cx="15.5" cy="14.5" r="1.5"></circle></svg>
@@ -70,38 +60,101 @@ if (githubUserCookie) {
 						</select>
 					</div>
 
-					{user ? (
-						<div class="nav-user">
-							<img src={user.avatar_url} alt={user.login} class="nav-avatar" />
-							<span class="nav-username">@{user.login}</span>
-							<a href="/api/auth/logout" class="nav-btn btn-secondary-small">Logout</a>
-						</div>
-					) : (
-						<div class="login-wrapper">
-							<a href="/api/auth/login" class="nav-btn btn-primary-small" id="nav-login-btn">
-								<svg class="github-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path></svg>
-								<span>Login with GitHub</span>
-							</a>
-						</div>
-					)}
+					<div id="nav-auth-slot" class="nav-auth-slot">
+						<a href="/demo" class="nav-btn btn-secondary-small">Live Demo</a>
+					</div>
 				</div>
 			</div>
 		</nav>
-		
+
 		<div class="page-content">
 			<slot />
 		</div>
 
-		<script is:inline>
-			const selector = document.getElementById('theme-selector');
+		<script>
+			interface AuthMeResponse {
+				authenticated: boolean;
+				oauth_enabled: boolean;
+				user: {
+					login: string;
+					avatar_url: string;
+					has_private_scope: boolean;
+				} | null;
+			}
+
+			const selector = document.getElementById('theme-selector') as HTMLSelectElement | null;
 			if (selector) {
 				selector.value = localStorage.getItem('stackscan-theme') || 'cyan';
 				selector.addEventListener('change', (e) => {
-					const newTheme = e.target.value;
-					document.documentElement.setAttribute('data-theme', newTheme);
-					localStorage.setItem('stackscan-theme', newTheme);
+					const target = e.target as HTMLSelectElement;
+					document.documentElement.setAttribute('data-theme', target.value);
+					localStorage.setItem('stackscan-theme', target.value);
 				});
 			}
+
+			async function hydrateNavbarAuth(): Promise<void> {
+				const slot = document.getElementById('nav-auth-slot');
+				if (!slot) return;
+
+				try {
+					const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+					if (!res.ok) return;
+					const data = (await res.json()) as AuthMeResponse;
+					window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: data }));
+
+					slot.textContent = '';
+
+					if (data.authenticated && data.user) {
+						const wrap = document.createElement('div');
+						wrap.className = 'nav-user';
+
+						if (data.user.avatar_url.startsWith('https://')) {
+							const img = document.createElement('img');
+							img.src = data.user.avatar_url;
+							img.alt = data.user.login;
+							img.className = 'nav-avatar';
+							wrap.appendChild(img);
+						}
+
+						const name = document.createElement('span');
+						name.className = 'nav-username';
+						name.textContent = `@${data.user.login}`;
+						wrap.appendChild(name);
+
+						const logoutBtn = document.createElement('button');
+						logoutBtn.type = 'button';
+						logoutBtn.className = 'nav-btn btn-secondary-small';
+						logoutBtn.textContent = 'Logout';
+						logoutBtn.addEventListener('click', async () => {
+							await fetch('/api/auth/logout', {
+								method: 'POST',
+								credentials: 'same-origin',
+							});
+							window.location.href = '/';
+						});
+						wrap.appendChild(logoutBtn);
+						slot.appendChild(wrap);
+					} else if (data.oauth_enabled) {
+						const returnTo = `${window.location.pathname}${window.location.search}`;
+						const loginLink = document.createElement('a');
+						loginLink.href = `/api/auth/login?return_to=${encodeURIComponent(returnTo)}`;
+						loginLink.className = 'nav-btn btn-primary-small';
+						loginLink.id = 'nav-login-btn';
+						loginLink.textContent = 'Login with GitHub';
+						slot.appendChild(loginLink);
+					} else {
+						const demoLink = document.createElement('a');
+						demoLink.href = '/demo';
+						demoLink.className = 'nav-btn btn-secondary-small';
+						demoLink.textContent = 'Live Demo';
+						slot.appendChild(demoLink);
+					}
+				} catch {
+					// Keep default demo link when offline
+				}
+			}
+
+			void hydrateNavbarAuth();
 		</script>
 	</body>
 </html>
@@ -223,27 +276,32 @@ if (githubUserCookie) {
 		color: var(--text-primary);
 	}
 
-	.nav-user {
+	.nav-auth-slot {
+		display: flex;
+		align-items: center;
+	}
+
+	:global(.nav-user) {
 		display: flex;
 		align-items: center;
 		gap: 12px;
 	}
 
-	.nav-avatar {
-		width: 32px;
-		height: 32px;
+	:global(.nav-avatar) {
+		width: 30px;
+		height: 30px;
 		border-radius: 50%;
-		border: 1.5px solid var(--color-primary);
+		border: 1.5px solid var(--color-accent);
 	}
 
-	.nav-username {
+	:global(.nav-username) {
 		font-size: 0.9rem;
 		font-weight: 600;
 		color: var(--text-secondary);
-		font-family: var(--font-sans);
+		font-family: var(--font-mono);
 	}
 
-	.nav-btn {
+	:global(.nav-btn) {
 		text-decoration: none;
 		font-weight: 600;
 		font-size: 0.85rem;
@@ -251,40 +309,31 @@ if (githubUserCookie) {
 		align-items: center;
 		gap: 6px;
 		border-radius: 6px;
+		cursor: pointer;
 		transition: all 0.2s;
 	}
 
-	.btn-primary-small {
+	:global(.btn-primary-small) {
 		background: linear-gradient(135deg, var(--color-primary) 0%, var(--color-accent) 100%);
 		color: #000;
 		padding: 6px 14px;
 		border: none;
 	}
 
-	.btn-primary-small:hover {
+	:global(.btn-primary-small:hover) {
 		transform: translateY(-1px);
-		filter: brightness(1.1);
+		filter: brightness(1.08);
 	}
 
-	.btn-secondary-small {
+	:global(.btn-secondary-small) {
 		background: rgba(255, 255, 255, 0.05);
-		border: 1px solid rgba(255, 255, 255, 0.08);
+		border: 1px solid rgba(255, 255, 255, 0.12);
 		color: var(--text-primary);
 		padding: 5px 12px;
 	}
 
-	.btn-secondary-small:hover {
-		background: rgba(255, 255, 255, 0.08);
-	}
-
-	.github-icon {
-		stroke: #000;
-	}
-
-	.login-wrapper {
-		display: flex;
-		align-items: center;
-		gap: 16px;
+	:global(.btn-secondary-small:hover) {
+		background: rgba(255, 255, 255, 0.1);
 	}
 
 	.page-content {
@@ -296,33 +345,8 @@ if (githubUserCookie) {
 			padding: 10px 16px;
 		}
 
-		.nav-container {
-			gap: 12px;
-		}
-
-		.logo-icon-small {
-			display: none; /* Hide icon to fit logo text */
-		}
-
-		.nav-username {
-			display: none; /* Hide username text to fit logout details */
-		}
-
-		.theme-selector-wrapper {
-			padding: 4px 6px;
-		}
-
-		.nav-btn {
-			padding: 6px 10px;
-			font-size: 0.8rem;
-		}
-
-		.btn-primary-small span {
+		:global(.nav-username) {
 			display: none;
-		}
-		
-		.btn-primary-small::after {
-			content: "Login";
 		}
 	}
 </style>

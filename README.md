@@ -1,46 +1,114 @@
-# Astro Starter Kit: Basics
+# STACK//SCAN
 
-```sh
-npm create astro@latest -- --template basics
+**See what any developer actually builds with.** StackScan inspects a GitHub user's repositories in real time and builds an interactive tech-stack bento dashboard plus a **live embeddable README SVG badge**, powered by a single-binary **Rust (`axum`)** engine serving a static **Astro 7** frontend.
+
+## Live Embeddable README SVG Badge
+
+Drop a dynamic StackScan card into any GitHub Profile README:
+
+```markdown
+[![StackScan](https://your-stackscan-host/api/badge/demo.svg)](https://your-stackscan-host/demo)
 ```
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
+Supported badge query parameters:
+- `style=card` (default multi-pill stack card) or `style=flat` (compact horizontal shield)
+- `theme=dark` (default SpaceX black/cyan) or `theme=light`
+- Served with `image/svg+xml`, strict XML escaping, `Content-Security-Policy: default-src 'none'`, `ETag` (`304 Not Modified`), and `Cache-Control`.
 
-## 🚀 Project Structure
-
-Inside of your Astro project, you'll see the following folders and files:
+## Architecture
 
 ```text
-/
-├── public/
-│   └── favicon.svg
-├── src
-│   ├── assets
-│   │   └── astro.svg
-│   ├── components
-│   │   └── Welcome.astro
-│   ├── layouts
-│   │   └── Layout.astro
-│   └── pages
-│       └── index.astro
-└── package.json
+Browser / README Badge
+        |
+        v
++-------------------------------------------------------------------+
+|  Single Rust Binary (axum 0.8 + tower-http, #![forbid(unsafe)])   |
+|                                                                   |
+|  - GET / , /{username}      -> Astro 7 static UI via ServeDir     |
+|  - GET /api/scan            -> Live SSE stream + Semaphore(4)     |
+|  - GET /api/profile/{user}  -> Cached profile JSON API            |
+|  - GET /api/badge/{u}.svg   -> Dynamic XML-escaped SVG badges     |
+|  - /api/auth/{login,callback,logout,me} -> Hardened GitHub OAuth  |
+|  - GET /health              -> SQLite readiness check             |
++-------------------------------------------------------------------+
+        |                                       |
+        v                                       v
+Embedded SQLite (WAL mode)             GitHub REST & Git Trees API
+- 24h TTL profile & repo cache         - Targeted manifest fetches
+- Strict (username, scope) isolation     (package.json, Cargo.toml,
+- Server-side OAuth sessions             pyproject.toml, go.mod, ...)
 ```
 
-To learn more about the folder structure of an Astro project, refer to [our guide on project structure](https://docs.astro.build/en/basics/project-structure/).
+## Security & Reliability Highlights
 
-## 🧞 Commands
+- **Zero unsafe Rust (`#![forbid(unsafe_code)]`)** and zero tarball extraction surface (uses GitHub Git Trees + size-capped manifest fetches instead of untarring untrusted archives).
+- **Minimal OAuth scopes:** Requests `read:user` by default. `repo` scope is requested ONLY when a user explicitly opts into scanning their own private repositories. Never requests `user:follow`.
+- **Private cache isolation:** SQLite cache keys isolate `public` vs `private:<owner>` entries. Private scans require an HMAC-SHA256 signed `HttpOnly` session cookie verified against server-side SQLite sessions where `session.login == requested_username` and `has_private_scope == true`. Public endpoints and SVG badges never expose private repositories.
+- **OAuth CSRF & open redirect protection:** Cryptographically random 32-byte `state` nonce signed in an `HttpOnly` cookie and verified in constant time; `return_to` strictly limited to relative paths starting with a single `/`.
+- **CSRF-safe logout:** `POST /api/auth/logout` with `Sec-Fetch-Site` / `Origin` verification and server-side session revocation.
+- **Bounded concurrency & DoS guards:** `tokio::sync::Semaphore` caps in-flight repository scans (default 4), `?limit=` strictly clamped to `1..=50`, strict GitHub username regex validation, per-IP rate limiting (`429 Retry-After`), and security headers on every response.
+- **Zero-config demo mode:** Works out of the box without OAuth credentials via public GitHub scanning and the built-in offline `/demo` showcase (`/api/badge/demo.svg`).
 
-All commands are run from the root of the project, from a terminal:
+## Local Development
 
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `npm install`             | Installs dependencies                            |
-| `npm run dev`             | Starts local dev server at `localhost:4321`      |
-| `npm run build`           | Build your production site to `./dist/`          |
-| `npm run preview`         | Preview your build locally, before deploying     |
-| `npm run astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `npm run astro -- --help` | Get help using the Astro CLI                     |
+### Prerequisites
+- Rust `1.97+` (`cargo`)
+- Node.js `22.12+` (`npm`)
 
-## 👀 Want to learn more?
+### 1. Build the static Astro frontend
+```bash
+npm ci
+npm run build
+```
 
-Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
+### 2. Run the Rust server (serves both API and built UI)
+```bash
+cp .env.example .env
+cd backend
+STATIC_DIR=../dist DATABASE_PATH=../data/stackscan.db cargo run
+```
+
+Open `http://localhost:8080` (or `http://localhost:8080/demo` and `http://localhost:8080/api/badge/demo.svg`).
+
+For hot-reloading frontend work, run `npm run dev` in the root directory alongside the Rust backend on port `8080`; Vite automatically proxies `/api/*` and `/health` to `http://127.0.0.1:8080`.
+
+## Docker Deployment (Single Container)
+
+```bash
+docker build -t stackscan:local .
+docker run --rm -p 8080:8080 -v stackscan-data:/data stackscan:local
+```
+
+Or deploy directly with `render.yaml` on Render (includes a persistent disk for SQLite WAL).
+
+## API Endpoints
+
+| Method & Path | Description |
+| --- | --- |
+| `GET /health` | Liveness and SQLite readiness probe |
+| `GET /api/scan?username=<user>` | Live SSE stream (`status`, `start`, `progress`, `done`, `error`). Supports `forks`, `archived`, `limit` (`1..=50`), `refresh`, and owner-only `private=true`. |
+| `GET /api/profile/{username}` | Cached profile scan JSON (`200` on hit, `404` on miss, `401`/`403` for unauthorized `private=true`) |
+| `GET /api/badge/{username}.svg` | Embeddable SVG badge (`?theme=dark\|light&style=card\|flat`) with `ETag` and `Cache-Control` |
+| `GET /api/auth/me` | Current verified session state and whether OAuth is configured |
+| `GET /api/auth/login` | Starts GitHub OAuth flow (`?return_to=/path&private=false`) |
+| `GET /api/auth/callback` | Validates signed `state` cookie, exchanges code, creates server-side session |
+| `POST /api/auth/logout` | Same-origin verified logout that revokes the SQLite session and clears cookies |
+
+## Verification & Testing
+
+```bash
+# Rust checks and integration/security test suite
+cd backend
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Frontend typecheck and static build
+cd ..
+npm run typecheck
+npm run build
+```
+
+## License
+
+MIT

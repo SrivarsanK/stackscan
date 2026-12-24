@@ -1,11 +1,14 @@
 import { defineConfig } from 'astro/config';
-import node from '@astrojs/node';
 
-// https://astro.build/config
+// Static frontend assets served directly by the Rust Axum binary via ServeDir.
 export default defineConfig({
-  output: 'server',
-  adapter: node({
-    mode: 'standalone',
-  }),
+  output: 'static',
+  vite: {
+    server: {
+      proxy: {
+        '/api': 'http://127.0.0.1:8080',
+        '/health': 'http://127.0.0.1:8080',
+      },
+    },
+  },
 });
-

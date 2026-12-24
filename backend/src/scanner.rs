@@ -1,0 +1,334 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chrono::Utc;
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::cache::{CacheScope, CacheStore, CachedRepoScan};
+use crate::detector::{demo_profile_result, detect_technologies, select_manifest_paths};
+use crate::error::AppError;
+use crate::github::GitHubClient;
+use crate::models::{GitHubRepoSummary, ProfileScanResult, ScanOptions, ScanSseEvent, ScannedRepo};
+
+pub struct ScanContext {
+    pub github: Arc<dyn GitHubClient>,
+    pub cache: Arc<CacheStore>,
+    pub max_concurrency: usize,
+}
+
+impl ScanContext {
+    pub async fn run_profile_scan(
+        &self,
+        username: &str,
+        options: ScanOptions,
+        scope: CacheScope,
+        token: Option<String>,
+        tx: mpsc::Sender<ScanSseEvent>,
+    ) -> Result<ProfileScanResult, AppError> {
+        let now_secs = Utc::now().timestamp();
+        let now_ms = Utc::now().timestamp_millis();
+
+        if username.eq_ignore_ascii_case("demo") && !options.include_private {
+            return self.run_demo_scan(options, &tx, now_secs, now_ms).await;
+        }
+
+        let is_self_private = matches!(scope, CacheScope::PrivateOwner(_));
+        let _ = tx
+            .send(ScanSseEvent::Status {
+                message: format!("Fetching GitHub profile for @{username}..."),
+            })
+            .await;
+
+        let profile = self
+            .github
+            .get_user_profile(username, token.as_deref())
+            .await?;
+
+        let _ = tx
+            .send(ScanSseEvent::Status {
+                message: if is_self_private {
+                    "Listing owner public and private repositories...".to_string()
+                } else {
+                    "Listing public repositories...".to_string()
+                },
+            })
+            .await;
+
+        let repos = self
+            .github
+            .get_user_repos(username, options, is_self_private, token.as_deref())
+            .await?;
+
+        let total_repos = repos.len();
+        let _ = tx
+            .send(ScanSseEvent::Start {
+                profile: profile.clone(),
+                total_repos,
+            })
+            .await;
+
+        if total_repos == 0 {
+            let empty_result = ProfileScanResult {
+                profile,
+                languages: BTreeMap::new(),
+                technologies: BTreeMap::new(),
+                repos: Vec::new(),
+                scanned_at: now_ms,
+                scope: scope_label(&scope),
+                demo: false,
+            };
+            self.cache
+                .set_profile(username, &scope, options, &empty_result, now_secs)?;
+            let _ = tx
+                .send(ScanSseEvent::Done(Box::new(empty_result.clone())))
+                .await;
+            return Ok(empty_result);
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(total_repos);
+
+        for repo in repos {
+            let sem = Arc::clone(&semaphore);
+            let github = Arc::clone(&self.github);
+            let cache = Arc::clone(&self.cache);
+            let completed = Arc::clone(&completed);
+            let tx_task = tx.clone();
+            let owner = username.to_string();
+            let token_task = token.clone();
+            let repo_scope = if repo.private {
+                scope.clone()
+            } else {
+                CacheScope::Public
+            };
+
+            let handle = tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return ScannedRepo {
+                        name: repo.name,
+                        html_url: repo.html_url,
+                        language: repo.language,
+                        private: repo.private,
+                        stargazers_count: repo.stargazers_count,
+                        updated_at: repo.updated_at,
+                        languages: BTreeMap::new(),
+                        technologies: Vec::new(),
+                        error: Some("scanner semaphore closed".to_string()),
+                    };
+                };
+
+                let scanned = scan_single_repo(
+                    github.as_ref(),
+                    cache.as_ref(),
+                    &owner,
+                    &repo,
+                    &repo_scope,
+                    token_task.as_deref(),
+                    now_secs,
+                    &tx_task,
+                )
+                .await;
+
+                let current = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = tx_task
+                    .send(ScanSseEvent::Progress {
+                        current,
+                        total: total_repos,
+                        repo_name: scanned.name.clone(),
+                        languages: scanned.languages.clone(),
+                        technologies: scanned.technologies.clone(),
+                    })
+                    .await;
+
+                scanned
+            });
+
+            handles.push(handle);
+        }
+
+        let mut scanned_repos = Vec::with_capacity(total_repos);
+        for handle in handles {
+            if let Ok(repo_result) = handle.await {
+                scanned_repos.push(repo_result);
+            }
+        }
+
+        let _ = tx
+            .send(ScanSseEvent::Status {
+                message: "Aggregating detected technologies...".to_string(),
+            })
+            .await;
+
+        let mut aggregated_langs: BTreeMap<String, u64> = BTreeMap::new();
+        let mut aggregated_techs: BTreeMap<String, u64> = BTreeMap::new();
+
+        for repo in &scanned_repos {
+            for (lang, bytes) in &repo.languages {
+                *aggregated_langs.entry(lang.clone()).or_insert(0) += *bytes;
+            }
+            for tech in &repo.technologies {
+                *aggregated_techs.entry(tech.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let final_result = ProfileScanResult {
+            profile,
+            languages: aggregated_langs,
+            technologies: aggregated_techs,
+            repos: scanned_repos,
+            scanned_at: Utc::now().timestamp_millis(),
+            scope: scope_label(&scope),
+            demo: false,
+        };
+
+        self.cache
+            .set_profile(username, &scope, options, &final_result, now_secs)?;
+
+        let _ = tx
+            .send(ScanSseEvent::Done(Box::new(final_result.clone())))
+            .await;
+
+        Ok(final_result)
+    }
+
+    async fn run_demo_scan(
+        &self,
+        options: ScanOptions,
+        tx: &mpsc::Sender<ScanSseEvent>,
+        now_secs: i64,
+        now_ms: i64,
+    ) -> Result<ProfileScanResult, AppError> {
+        let demo = demo_profile_result(now_ms);
+        let _ = tx
+            .send(ScanSseEvent::Status {
+                message: "Loading built-in StackScan demo profile...".to_string(),
+            })
+            .await;
+        let _ = tx
+            .send(ScanSseEvent::Start {
+                profile: demo.profile.clone(),
+                total_repos: demo.repos.len(),
+            })
+            .await;
+
+        for (idx, repo) in demo.repos.iter().enumerate() {
+            let _ = tx
+                .send(ScanSseEvent::Progress {
+                    current: idx + 1,
+                    total: demo.repos.len(),
+                    repo_name: repo.name.clone(),
+                    languages: repo.languages.clone(),
+                    technologies: repo.technologies.clone(),
+                })
+                .await;
+        }
+
+        self.cache
+            .set_profile("demo", &CacheScope::Public, options, &demo, now_secs)?;
+        let _ = tx.send(ScanSseEvent::Done(Box::new(demo.clone()))).await;
+        Ok(demo)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_single_repo(
+    github: &dyn GitHubClient,
+    cache: &CacheStore,
+    owner: &str,
+    repo: &GitHubRepoSummary,
+    scope: &CacheScope,
+    token: Option<&str>,
+    now_secs: i64,
+    tx: &mpsc::Sender<ScanSseEvent>,
+) -> ScannedRepo {
+    let cache_ref = repo.pushed_at.as_deref().unwrap_or(&repo.updated_at);
+
+    if let Ok(Some(cached)) = cache.get_repo(owner, &repo.name, scope, cache_ref, now_secs) {
+        return ScannedRepo {
+            name: repo.name.clone(),
+            html_url: repo.html_url.clone(),
+            language: repo.language.clone(),
+            private: repo.private,
+            stargazers_count: repo.stargazers_count,
+            updated_at: repo.updated_at.clone(),
+            languages: cached.languages,
+            technologies: cached.technologies,
+            error: None,
+        };
+    }
+
+    let _ = tx
+        .send(ScanSseEvent::Status {
+            message: format!("Scanning {}...", repo.name),
+        })
+        .await;
+
+    let (langs_res, tree_res) = tokio::join!(
+        github.get_repo_languages(owner, &repo.name, token),
+        github.get_repo_tree_paths(owner, &repo.name, &repo.default_branch, token),
+    );
+
+    let languages = match langs_res {
+        Ok(l) => l,
+        Err(err) => {
+            return ScannedRepo {
+                name: repo.name.clone(),
+                html_url: repo.html_url.clone(),
+                language: repo.language.clone(),
+                private: repo.private,
+                stargazers_count: repo.stargazers_count,
+                updated_at: repo.updated_at.clone(),
+                languages: BTreeMap::new(),
+                technologies: Vec::new(),
+                error: Some(err.public_message()),
+            };
+        }
+    };
+
+    let tree_paths = tree_res.unwrap_or_default();
+    let manifest_paths = select_manifest_paths(&tree_paths);
+    let mut manifests = BTreeMap::new();
+
+    for path in manifest_paths {
+        if let Ok(Some(text)) = github
+            .get_manifest_text(owner, &repo.name, &path, token)
+            .await
+        {
+            manifests.insert(path, text);
+        }
+    }
+
+    let technologies = detect_technologies(&tree_paths, &manifests, &languages);
+    let _ = cache.set_repo(
+        owner,
+        &repo.name,
+        scope,
+        cache_ref,
+        &CachedRepoScan {
+            languages: languages.clone(),
+            technologies: technologies.clone(),
+        },
+        now_secs,
+    );
+
+    ScannedRepo {
+        name: repo.name.clone(),
+        html_url: repo.html_url.clone(),
+        language: repo.language.clone(),
+        private: repo.private,
+        stargazers_count: repo.stargazers_count,
+        updated_at: repo.updated_at.clone(),
+        languages,
+        technologies,
+        error: None,
+    }
+}
+
+fn scope_label(scope: &CacheScope) -> String {
+    match scope {
+        CacheScope::Public => "public".to_string(),
+        CacheScope::PrivateOwner(_) => "private".to_string(),
+    }
+}

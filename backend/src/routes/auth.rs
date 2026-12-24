@@ -1,0 +1,258 @@
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::error::AppError;
+use crate::models::{PublicSessionUser, StoredSession};
+use crate::routes::AppState;
+use crate::session::{
+    OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, OAuthStatePayload, SESSION_COOKIE_NAME,
+    SESSION_TTL_SECS, build_clear_cookie, build_set_cookie, extract_cookie, random_hex_32,
+    sign_oauth_state, sign_session_token, verify_oauth_state, verify_session_token,
+};
+use crate::validation::{validate_return_to, validate_same_origin_post};
+
+#[derive(Debug, Deserialize)]
+pub struct LoginQuery {
+    pub return_to: Option<String>,
+    pub redirect: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+}
+
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let session = state.resolve_session(&headers)?;
+    let user = session.as_ref().map(PublicSessionUser::from);
+    let body = Json(json!({
+        "authenticated": user.is_some(),
+        "oauth_enabled": state.config.oauth_enabled(),
+        "user": user,
+    }));
+
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
+}
+
+pub async fn login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, AppError> {
+    // Always validate return_to/redirect strictly first so open redirects fail with 400.
+    let raw_return_to = query.return_to.as_deref().or(query.redirect.as_deref());
+    let return_to = validate_return_to(raw_return_to)?;
+
+    let Some(client_id) = state.config.github_client_id.as_deref() else {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub OAuth is not configured on this server. Public scans and /demo work without login."
+                .to_string(),
+        ));
+    };
+    if state.config.github_client_secret.is_none() {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub OAuth client secret is not configured on this server.".to_string(),
+        ));
+    }
+
+    let state_nonce = random_hex_32()?;
+    let now_secs = Utc::now().timestamp();
+    let oauth_payload = OAuthStatePayload {
+        state: state_nonce.clone(),
+        return_to,
+        include_private: query.private,
+        exp: now_secs + OAUTH_STATE_TTL_SECS,
+    };
+    let state_cookie_val = sign_oauth_state(&state.config.session_secret, &oauth_payload)?;
+
+    // Minimal least-privilege scope: read:user by default, repo ONLY on explicit private opt-in.
+    let scope = if query.private {
+        "read:user repo"
+    } else {
+        "read:user"
+    };
+
+    let authorize_url = format!(
+        "{}/login/oauth/authorize?client_id={}&redirect_uri={}&scope={}&state={}",
+        state.config.github_oauth_base,
+        urlencoding::encode(client_id),
+        urlencoding::encode(&state.config.github_redirect_uri),
+        urlencoding::encode(scope),
+        urlencoding::encode(&state_nonce),
+    );
+
+    let secure = state.config.cookie_secure_for(&headers);
+    let cookie = build_set_cookie(
+        OAUTH_STATE_COOKIE_NAME,
+        &state_cookie_val,
+        OAUTH_STATE_TTL_SECS,
+        secure,
+    );
+
+    let mut response = Redirect::temporary(&authorize_url).into_response();
+    if let Ok(cookie_header) = HeaderValue::from_str(&cookie) {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, cookie_header);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+pub async fn callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Result<Response, AppError> {
+    let code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing OAuth authorization code.".to_string()))?;
+
+    let query_state = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing OAuth state parameter.".to_string()))?;
+
+    let cookie_val = extract_cookie(&headers, OAUTH_STATE_COOKIE_NAME).ok_or_else(|| {
+        AppError::BadRequest(
+            "Missing OAuth state cookie. Please restart login from StackScan.".to_string(),
+        )
+    })?;
+
+    let now_secs = Utc::now().timestamp();
+    let verified_state = verify_oauth_state(
+        &state.config.session_secret,
+        &cookie_val,
+        query_state,
+        now_secs,
+    )?;
+
+    // Defense in depth: re-validate return_to before redirecting.
+    let return_to = validate_return_to(Some(&verified_state.return_to))?;
+
+    let (Some(client_id), Some(client_secret)) = (
+        state.config.github_client_id.as_deref(),
+        state.config.github_client_secret.as_deref(),
+    ) else {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub OAuth credentials are not configured on this server.".to_string(),
+        ));
+    };
+
+    let token_exchange = state
+        .github
+        .exchange_oauth_code(
+            client_id,
+            client_secret,
+            code,
+            &state.config.github_redirect_uri,
+        )
+        .await?;
+
+    let user_info = state
+        .github
+        .get_authenticated_user(&token_exchange.access_token)
+        .await?;
+
+    let token_scopes_has_repo = token_exchange
+        .scope
+        .split([',', ' '])
+        .any(|s| s.trim().eq_ignore_ascii_case("repo"));
+    let has_private_scope = user_info.has_private_scope || token_scopes_has_repo;
+
+    let session_id = random_hex_32()?;
+    let expires_at = now_secs + SESSION_TTL_SECS;
+
+    let stored = StoredSession {
+        session_id: session_id.clone(),
+        login: user_info.login,
+        avatar_url: user_info.avatar_url,
+        has_private_scope,
+        access_token: token_exchange.access_token,
+        expires_at,
+    };
+    state.cache.save_session(&stored)?;
+
+    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
+    let secure = state.config.cookie_secure_for(&headers);
+
+    let session_cookie = build_set_cookie(
+        SESSION_COOKIE_NAME,
+        &signed_session,
+        SESSION_TTL_SECS,
+        secure,
+    );
+    let clear_state_cookie = build_clear_cookie(OAUTH_STATE_COOKIE_NAME, secure);
+
+    let mut response = Redirect::to(&return_to).into_response();
+    if let Ok(val) = HeaderValue::from_str(&session_cookie) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&clear_state_cookie) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+
+    Ok(response)
+}
+
+pub async fn logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    validate_same_origin_post(&headers, &state.config.public_base_url)?;
+
+    let now_secs = Utc::now().timestamp();
+    if let Some(raw_cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        && let Some(session_id) =
+            verify_session_token(&state.config.session_secret, &raw_cookie, now_secs)
+    {
+        let _ = state.cache.delete_session(&session_id);
+    }
+
+    let secure = state.config.cookie_secure_for(&headers);
+    let clear_session = build_clear_cookie(SESSION_COOKIE_NAME, secure);
+    let clear_legacy_token = build_clear_cookie("github_token", secure);
+    let clear_legacy_user = build_clear_cookie("github_user", secure);
+
+    let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    for c in [clear_session, clear_legacy_token, clear_legacy_user] {
+        if let Ok(val) = HeaderValue::from_str(&c) {
+            response.headers_mut().append(header::SET_COOKIE, val);
+        }
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}

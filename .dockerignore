@@ -1,0 +1,16 @@
+.git
+.github
+node_modules
+dist
+.astro
+target
+backend/target
+data
+.cache
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+dev.log

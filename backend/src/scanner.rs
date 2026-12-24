@@ -24,13 +24,11 @@ impl ScanContext {
         options: ScanOptions,
         scope: CacheScope,
         token: Option<String>,
+        bypass_repo_cache: bool,
         tx: mpsc::Sender<ScanSseEvent>,
     ) -> Result<ProfileScanResult, AppError> {
-        let now_secs = Utc::now().timestamp();
-        let now_ms = Utc::now().timestamp_millis();
-
         if username.eq_ignore_ascii_case("demo") && !options.include_private {
-            return self.run_demo_scan(options, &tx, now_secs, now_ms).await;
+            return self.run_demo_scan(options, &tx).await;
         }
 
         let is_self_private = matches!(scope, CacheScope::PrivateOwner(_));
@@ -69,17 +67,26 @@ impl ScanContext {
             .await;
 
         if total_repos == 0 {
+            let store_now = Utc::now();
             let empty_result = ProfileScanResult {
                 profile,
                 languages: BTreeMap::new(),
                 technologies: BTreeMap::new(),
                 repos: Vec::new(),
-                scanned_at: now_ms,
+                scanned_at: store_now.timestamp_millis(),
                 scope: scope_label(&scope),
                 demo: false,
             };
-            self.cache
-                .set_profile(username, &scope, options, &empty_result, now_secs)?;
+            if bypass_repo_cache && matches!(scope, CacheScope::Public) {
+                let _ = self.cache.invalidate_public_profiles(username);
+            }
+            self.cache.set_profile(
+                username,
+                &scope,
+                options,
+                &empty_result,
+                store_now.timestamp(),
+            )?;
             let _ = tx
                 .send(ScanSseEvent::Done(Box::new(empty_result.clone())))
                 .await;
@@ -126,7 +133,7 @@ impl ScanContext {
                     &repo,
                     &repo_scope,
                     token_task.as_deref(),
-                    now_secs,
+                    bypass_repo_cache,
                     &tx_task,
                 )
                 .await;
@@ -149,9 +156,18 @@ impl ScanContext {
         }
 
         let mut scanned_repos = Vec::with_capacity(total_repos);
+        let mut any_incomplete = false;
         for handle in handles {
-            if let Ok(repo_result) = handle.await {
-                scanned_repos.push(repo_result);
+            match handle.await {
+                Ok(repo_result) => {
+                    if repo_result.error.is_some() {
+                        any_incomplete = true;
+                    }
+                    scanned_repos.push(repo_result);
+                }
+                Err(_) => {
+                    any_incomplete = true;
+                }
             }
         }
 
@@ -173,18 +189,30 @@ impl ScanContext {
             }
         }
 
+        let store_now = Utc::now();
         let final_result = ProfileScanResult {
             profile,
             languages: aggregated_langs,
             technologies: aggregated_techs,
             repos: scanned_repos,
-            scanned_at: Utc::now().timestamp_millis(),
+            scanned_at: store_now.timestamp_millis(),
             scope: scope_label(&scope),
             demo: false,
         };
 
-        self.cache
-            .set_profile(username, &scope, options, &final_result, now_secs)?;
+        // Never cache incomplete profile scans whose tree/manifest fetches failed.
+        if !any_incomplete {
+            if bypass_repo_cache && matches!(scope, CacheScope::Public) {
+                let _ = self.cache.invalidate_public_profiles(username);
+            }
+            self.cache.set_profile(
+                username,
+                &scope,
+                options,
+                &final_result,
+                store_now.timestamp(),
+            )?;
+        }
 
         let _ = tx
             .send(ScanSseEvent::Done(Box::new(final_result.clone())))
@@ -197,10 +225,9 @@ impl ScanContext {
         &self,
         options: ScanOptions,
         tx: &mpsc::Sender<ScanSseEvent>,
-        now_secs: i64,
-        now_ms: i64,
     ) -> Result<ProfileScanResult, AppError> {
-        let demo = demo_profile_result(now_ms);
+        let store_now = Utc::now();
+        let demo = demo_profile_result(store_now.timestamp_millis());
         let _ = tx
             .send(ScanSseEvent::Status {
                 message: "Loading built-in StackScan demo profile...".to_string(),
@@ -225,8 +252,13 @@ impl ScanContext {
                 .await;
         }
 
-        self.cache
-            .set_profile("demo", &CacheScope::Public, options, &demo, now_secs)?;
+        self.cache.set_profile(
+            "demo",
+            &CacheScope::Public,
+            options,
+            &demo,
+            store_now.timestamp(),
+        )?;
         let _ = tx.send(ScanSseEvent::Done(Box::new(demo.clone()))).await;
         Ok(demo)
     }
@@ -240,12 +272,15 @@ async fn scan_single_repo(
     repo: &GitHubRepoSummary,
     scope: &CacheScope,
     token: Option<&str>,
-    now_secs: i64,
+    bypass_repo_cache: bool,
     tx: &mpsc::Sender<ScanSseEvent>,
 ) -> ScannedRepo {
     let cache_ref = repo.pushed_at.as_deref().unwrap_or(&repo.updated_at);
 
-    if let Ok(Some(cached)) = cache.get_repo(owner, &repo.name, scope, cache_ref, now_secs) {
+    if !bypass_repo_cache
+        && let Ok(Some(cached)) =
+            cache.get_repo(owner, &repo.name, scope, cache_ref, Utc::now().timestamp())
+    {
         return ScannedRepo {
             name: repo.name.clone(),
             html_url: repo.html_url.clone(),
@@ -287,31 +322,54 @@ async fn scan_single_repo(
         }
     };
 
-    let tree_paths = tree_res.unwrap_or_default();
+    let mut fetch_error: Option<String> = None;
+    let tree_paths = match tree_res {
+        Ok(paths) => paths,
+        Err(err) => {
+            fetch_error = Some(err.public_message());
+            Vec::new()
+        }
+    };
+
     let manifest_paths = select_manifest_paths(&tree_paths);
     let mut manifests = BTreeMap::new();
 
     for path in manifest_paths {
-        if let Ok(Some(text)) = github
+        match github
             .get_manifest_text(owner, &repo.name, &path, token)
             .await
         {
-            manifests.insert(path, text);
+            Ok(Some(text)) => {
+                manifests.insert(path, text);
+            }
+            Ok(None) => {
+                // Intentionally skipped (missing, binary, or above MAX_MANIFEST_BYTES)
+            }
+            Err(err) => {
+                if fetch_error.is_none() {
+                    fetch_error = Some(err.public_message());
+                }
+            }
         }
     }
 
     let technologies = detect_technologies(&tree_paths, &manifests, &languages);
-    let _ = cache.set_repo(
-        owner,
-        &repo.name,
-        scope,
-        cache_ref,
-        &CachedRepoScan {
-            languages: languages.clone(),
-            technologies: technologies.clone(),
-        },
-        now_secs,
-    );
+
+    // Only persist to repo cache when tree and manifest fetches completed cleanly.
+    if fetch_error.is_none() {
+        let store_ts = Utc::now().timestamp();
+        let _ = cache.set_repo(
+            owner,
+            &repo.name,
+            scope,
+            cache_ref,
+            &CachedRepoScan {
+                languages: languages.clone(),
+                technologies: technologies.clone(),
+            },
+            store_ts,
+        );
+    }
 
     ScannedRepo {
         name: repo.name.clone(),
@@ -322,7 +380,7 @@ async fn scan_single_repo(
         updated_at: repo.updated_at.clone(),
         languages,
         technologies,
-        error: None,
+        error: fetch_error,
     }
 }
 

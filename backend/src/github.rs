@@ -321,13 +321,13 @@ impl GitHubClient for ReqwestGitHubClient {
             .await
             .map_err(|e| AppError::Upstream(format!("failed to decode git tree: {e}")))?;
 
-        Ok(tree
-            .tree
-            .into_iter()
-            .filter(|e| e.entry_type == "blob")
-            .take(2_000)
-            .map(|e| e.path)
-            .collect())
+        Ok(prioritize_and_cap_tree_paths(
+            tree.tree
+                .into_iter()
+                .filter(|e| e.entry_type == "blob")
+                .map(|e| e.path),
+            2_000,
+        ))
     }
 
     async fn get_manifest_text(
@@ -358,13 +358,22 @@ impl GitHubClient for ReqwestGitHubClient {
             req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
         }
 
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("manifest fetch failed: {e}")))?;
 
-        if !resp.status().is_success() {
+        if matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
             return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(map_github_status(
+                resp.status(),
+                &format!("{owner}/{repo}:{path}"),
+            ));
         }
 
         if let Some(len) = resp.content_length()
@@ -373,16 +382,23 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(None);
         }
 
-        let bytes = resp
-            .bytes()
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| AppError::Upstream(format!("failed to read manifest bytes: {e}")))?;
+            .map_err(|e| AppError::Upstream(format!("failed to read manifest chunk: {e}")))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&chunk);
+        }
 
-        if bytes.len() > MAX_MANIFEST_BYTES {
+        if buf.len() > MAX_MANIFEST_BYTES {
             return Ok(None);
         }
 
-        Ok(String::from_utf8(bytes.to_vec()).ok())
+        Ok(String::from_utf8(buf).ok())
     }
 
     async fn exchange_oauth_code(
@@ -472,5 +488,108 @@ impl GitHubClient for ReqwestGitHubClient {
             avatar_url: user.avatar_url,
             has_private_scope,
         })
+    }
+}
+
+/// Keeps root and shallow manifest/config paths ahead of deep asset blobs before applying a cap.
+#[must_use]
+pub fn prioritize_and_cap_tree_paths<I>(paths: I, max_paths: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut high_signal = Vec::new();
+    let mut shallow = Vec::new();
+    let mut other = Vec::new();
+
+    for path in paths {
+        let depth = path.matches('/').count();
+        let lower = path.to_ascii_lowercase();
+        let file = lower.rsplit('/').next().unwrap_or(&lower);
+        let is_manifest_or_config = depth <= 2
+            && (matches!(
+                file,
+                "package.json"
+                    | "cargo.toml"
+                    | "pyproject.toml"
+                    | "requirements.txt"
+                    | "go.mod"
+                    | "gemfile"
+                    | "composer.json"
+                    | "pom.xml"
+                    | "build.gradle"
+                    | "build.gradle.kts"
+                    | "pubspec.yaml"
+                    | "mix.exs"
+                    | "dockerfile"
+                    | "docker-compose.yml"
+                    | "docker-compose.yaml"
+                    | "compose.yml"
+                    | "compose.yaml"
+                    | "tsconfig.json"
+                    | "schema.prisma"
+                    | "vercel.json"
+                    | "netlify.toml"
+                    | "fly.toml"
+                    | "render.yaml"
+                    | "wrangler.toml"
+                    | "wrangler.jsonc"
+                    | "flake.nix"
+            ) || lower.starts_with(".github/workflows/")
+                || file.ends_with(".csproj")
+                || file.ends_with(".tf")
+                || file.starts_with("astro.config.")
+                || file.starts_with("next.config.")
+                || file.starts_with("nuxt.config.")
+                || file.starts_with("vite.config.")
+                || file.starts_with("svelte.config.")
+                || file.starts_with("tailwind.config.")
+                || file.starts_with("drizzle.config.")
+                || file.starts_with("playwright.config.")
+                || file.starts_with("vitest.config.")
+                || file.starts_with("jest.config."));
+
+        if is_manifest_or_config {
+            high_signal.push(path);
+        } else if depth <= 1 {
+            if shallow.len() < max_paths {
+                shallow.push(path);
+            }
+        } else if other.len() < max_paths {
+            other.push(path);
+        }
+    }
+
+    let mut result =
+        Vec::with_capacity(max_paths.min(high_signal.len() + shallow.len() + other.len()));
+    result.extend(high_signal.into_iter().take(max_paths));
+    if result.len() < max_paths {
+        let rem = max_paths - result.len();
+        result.extend(shallow.into_iter().take(rem));
+    }
+    if result.len() < max_paths {
+        let rem = max_paths - result.len();
+        result.extend(other.into_iter().take(rem));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_root_manifests_when_thousands_of_assets_precede_them() {
+        let mut blobs: Vec<String> = (0..2_500)
+            .map(|i| format!("assets/images/nested/img_{i:04}.png"))
+            .collect();
+        blobs.push("package.json".to_string());
+        blobs.push("Cargo.toml".to_string());
+        blobs.push(".github/workflows/ci.yml".to_string());
+
+        let capped = prioritize_and_cap_tree_paths(blobs, 2_000);
+        assert_eq!(capped.len(), 2_000);
+        assert!(capped.iter().any(|p| p == "package.json"));
+        assert!(capped.iter().any(|p| p == "Cargo.toml"));
+        assert!(capped.iter().any(|p| p == ".github/workflows/ci.yml"));
     }
 }

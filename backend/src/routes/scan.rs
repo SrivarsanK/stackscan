@@ -158,7 +158,7 @@ pub async fn scan_sse(
             max_concurrency,
         };
         if let Err(err) = ctx
-            .run_profile_scan(&username, options, scope, token, tx.clone())
+            .run_profile_scan(&username, options, scope, token, refresh, tx.clone())
             .await
         {
             let _ = tx

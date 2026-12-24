@@ -304,11 +304,46 @@ impl CacheStore {
         Ok(())
     }
 
-    pub fn save_session(&self, session: &StoredSession) -> Result<(), AppError> {
+    /// Invalidates all public profile cache snapshots for a username (used during refresh).
+    pub fn invalidate_public_profiles(&self, username: &str) -> Result<(), AppError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let user_key = username.to_ascii_lowercase();
+        conn.execute(
+            "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = 'public'",
+            params![user_key],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to invalidate public cache: {e}")))?;
+        Ok(())
+    }
+
+    /// Removes all expired sessions independently of session lookup so tokens do not linger.
+    pub fn purge_expired_sessions(&self, now_secs: i64) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = conn
+            .execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
+        Ok(removed)
+    }
+
+    pub fn save_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            params![now_secs],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
         conn.execute(
             "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -480,5 +515,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn save_session_purges_expired_sessions_independently_of_lookup() {
+        let store = CacheStore::open(":memory:", 3600).unwrap();
+        let old = StoredSession {
+            session_id: "expired_sess".to_string(),
+            login: "olduser".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: true,
+            access_token: "gho_expired".to_string(),
+            expires_at: 1000,
+        };
+        store.save_session(&old, 500).unwrap();
+
+        let fresh = StoredSession {
+            session_id: "fresh_sess".to_string(),
+            login: "newuser".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            access_token: "gho_fresh".to_string(),
+            expires_at: 5000,
+        };
+        store.save_session(&fresh, 2000).unwrap();
+
+        // Expired row must already be deleted from SQLite even without looking it up
+        assert!(store.get_session("expired_sess", 500).unwrap().is_none());
+        assert!(store.get_session("fresh_sess", 2000).unwrap().is_some());
     }
 }

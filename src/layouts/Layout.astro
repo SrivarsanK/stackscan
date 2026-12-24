@@ -82,6 +82,12 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 				} | null;
 			}
 
+			declare global {
+				interface Window {
+					__stackscanAuth?: AuthMeResponse;
+				}
+			}
+
 			const selector = document.getElementById('theme-selector') as HTMLSelectElement | null;
 			if (selector) {
 				selector.value = localStorage.getItem('stackscan-theme') || 'cyan';
@@ -97,9 +103,13 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 				if (!slot) return;
 
 				try {
-					const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+					const res = await fetch('/api/auth/me', {
+						credentials: 'same-origin',
+						cache: 'no-store',
+					});
 					if (!res.ok) return;
 					const data = (await res.json()) as AuthMeResponse;
+					window.__stackscanAuth = data;
 					window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: data }));
 
 					slot.textContent = '';
@@ -126,11 +136,24 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 						logoutBtn.className = 'nav-btn btn-secondary-small';
 						logoutBtn.textContent = 'Logout';
 						logoutBtn.addEventListener('click', async () => {
-							await fetch('/api/auth/logout', {
-								method: 'POST',
-								credentials: 'same-origin',
-							});
-							window.location.href = '/';
+							logoutBtn.disabled = true;
+							logoutBtn.textContent = 'Signing out...';
+							try {
+								const logoutRes = await fetch('/api/auth/logout', {
+									method: 'POST',
+									credentials: 'same-origin',
+								});
+								if (!logoutRes.ok) {
+									logoutBtn.disabled = false;
+									logoutBtn.textContent = 'Retry Logout';
+									return;
+								}
+								window.__stackscanAuth = undefined;
+								window.location.href = '/';
+							} catch {
+								logoutBtn.disabled = false;
+								logoutBtn.textContent = 'Retry Logout';
+							}
 						});
 						wrap.appendChild(logoutBtn);
 						slot.appendChild(wrap);

@@ -37,7 +37,7 @@ ENV HOST=0.0.0.0 \
     PORT=8080 \
     STATIC_DIR=/app/dist \
     DATABASE_PATH=/data/stackscan.db \
-    TRUST_PROXY=true
+    TRUST_PROXY=false
 
 EXPOSE 8080
 VOLUME ["/data"]

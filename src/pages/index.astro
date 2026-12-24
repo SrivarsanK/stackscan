@@ -94,6 +94,7 @@ import Layout from '../layouts/Layout.astro';
 
 <script>
 	import { gsap } from 'gsap';
+	import { buildProfileUrl } from '../scripts/tech-meta';
 
 	interface AuthState {
 		authenticated: boolean;
@@ -150,9 +151,8 @@ import Layout from '../layouts/Layout.astro';
 	const scanMineBtn = document.getElementById('btn-scan-mine') as HTMLButtonElement | null;
 	const scanMineLabel = document.getElementById('btn-scan-mine-label');
 
-	window.addEventListener('stackscan:auth', (ev: Event) => {
-		const custom = ev as CustomEvent<AuthState>;
-		authState = custom.detail;
+	function applyAuthState(detail: AuthState): void {
+		authState = detail;
 
 		if (authState.oauth_enabled && privateWrapper) {
 			privateWrapper.style.display = 'flex';
@@ -163,7 +163,16 @@ import Layout from '../layouts/Layout.astro';
 			scanMineBtn.dataset.username = authState.user.login;
 			scanMineLabel.textContent = `Scan my profile (@${authState.user.login})`;
 		}
+	}
+
+	window.addEventListener('stackscan:auth', (ev: Event) => {
+		const custom = ev as CustomEvent<AuthState>;
+		applyAuthState(custom.detail);
 	});
+
+	if (window.__stackscanAuth) {
+		applyAuthState(window.__stackscanAuth);
+	}
 
 	function sanitizeUsername(raw: string): string {
 		let cleaned = raw.trim().replace(/^@+/, '');
@@ -193,7 +202,7 @@ import Layout from '../layouts/Layout.astro';
 
 		if (privateInput?.checked) {
 			params.set('private', 'true');
-			const targetPath = `/${encodeURIComponent(targetUsername)}?${params.toString()}`;
+			const targetPath = buildProfileUrl(targetUsername, params);
 			const isOwnerWithScope =
 				authState.authenticated &&
 				authState.user !== null &&
@@ -206,8 +215,7 @@ import Layout from '../layouts/Layout.astro';
 			}
 		}
 
-		const qs = params.toString();
-		window.location.href = `/${encodeURIComponent(targetUsername)}${qs ? `?${qs}` : ''}`;
+		window.location.href = buildProfileUrl(targetUsername, params);
 	}
 
 	usernameInput?.addEventListener('input', () => {

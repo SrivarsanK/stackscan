@@ -80,11 +80,7 @@ pub async fn get_badge(
     };
 
     let etag = compute_etag(&svg);
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == etag)
-    {
+    if if_none_match_matches(&headers, &etag) {
         let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
         if let Ok(etag_val) = HeaderValue::from_str(&etag) {
             not_mod.headers_mut().insert(header::ETAG, etag_val);
@@ -119,4 +115,68 @@ pub async fn get_badge(
     );
 
     Ok(resp)
+}
+
+/// RFC 9110 weak comparison for `If-None-Match` supporting `*`, `W/` prefixes, and comma lists.
+#[must_use]
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let target = current_etag.strip_prefix("W/").unwrap_or(current_etag);
+    for val in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let token = candidate.trim();
+            if token == "*" {
+                return true;
+            }
+            let normalized = token.strip_prefix("W/").unwrap_or(token);
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_if_none_match_wildcard_weak_and_lists() {
+        let etag = "\"abcd1234\"";
+
+        let mut exact = HeaderMap::new();
+        exact.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"abcd1234\""),
+        );
+        assert!(if_none_match_matches(&exact, etag));
+
+        let mut weak = HeaderMap::new();
+        weak.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"abcd1234\""),
+        );
+        assert!(if_none_match_matches(&weak, etag));
+
+        let mut list = HeaderMap::new();
+        list.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"other\", W/\"abcd1234\", \"third\""),
+        );
+        assert!(if_none_match_matches(&list, etag));
+
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_matches(&wildcard, etag));
+
+        let mut miss = HeaderMap::new();
+        miss.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"different\""),
+        );
+        assert!(!if_none_match_matches(&miss, etag));
+    }
 }

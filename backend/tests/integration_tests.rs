@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::Utc;
 use http_body_util::BodyExt as _;
@@ -31,6 +33,7 @@ struct MockGitHub {
     last_requested_limit: AtomicUsize,
     oauth_login: String,
     oauth_has_private_scope: bool,
+    fail_tree_fetch: AtomicBool,
 }
 
 impl MockGitHub {
@@ -43,6 +46,7 @@ impl MockGitHub {
             last_requested_limit: AtomicUsize::new(0),
             oauth_login: "alice".to_string(),
             oauth_has_private_scope: true,
+            fail_tree_fetch: AtomicBool::new(false),
         }
     }
 }
@@ -121,6 +125,11 @@ impl GitHubClient for MockGitHub {
         _default_branch: &str,
         _token: Option<&str>,
     ) -> Result<Vec<String>, AppError> {
+        if self.fail_tree_fetch.load(Ordering::SeqCst) {
+            return Err(AppError::Upstream(
+                "simulated tree fetch timeout".to_string(),
+            ));
+        }
         Ok(vec![
             "Cargo.toml".to_string(),
             "Dockerfile".to_string(),
@@ -179,6 +188,7 @@ fn test_config(max_concurrency: usize, rate_limit: u32) -> AppConfig {
         session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
         cookie_secure: None,
         trust_proxy: false,
+        trusted_proxies: Vec::new(),
         github_client_id: Some("test_client_id".to_string()),
         github_client_secret: Some("test_client_secret".to_string()),
         github_redirect_uri: "http://localhost:8080/api/auth/callback".to_string(),
@@ -481,14 +491,17 @@ async fn private_cache_blocked_without_signed_session_and_forged_github_user_coo
     let exp = Utc::now().timestamp() + 3600;
     state
         .cache
-        .save_session(&stackscan_server::models::StoredSession {
-            session_id: bob_sess_id.to_string(),
-            login: "bob".to_string(),
-            avatar_url: String::new(),
-            has_private_scope: true,
-            access_token: "tok_bob".to_string(),
-            expires_at: exp,
-        })
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: bob_sess_id.to_string(),
+                login: "bob".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: true,
+                access_token: "tok_bob".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
         .unwrap();
     let bob_cookie = sign_session_token(&state.config.session_secret, bob_sess_id, exp).unwrap();
     let bob_resp = app
@@ -511,14 +524,17 @@ async fn private_cache_blocked_without_signed_session_and_forged_github_user_coo
     let alice_sess_id = "alice_session_id_67890";
     state
         .cache
-        .save_session(&stackscan_server::models::StoredSession {
-            session_id: alice_sess_id.to_string(),
-            login: "alice".to_string(),
-            avatar_url: String::new(),
-            has_private_scope: true,
-            access_token: "tok_alice".to_string(),
-            expires_at: exp,
-        })
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: alice_sess_id.to_string(),
+                login: "alice".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: true,
+                access_token: "tok_alice".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
         .unwrap();
     let alice_cookie =
         sign_session_token(&state.config.session_secret, alice_sess_id, exp).unwrap();
@@ -878,4 +894,184 @@ async fn https_config_sets_secure_cookie_flag_and_static_profile_fallback_works(
         .await
         .unwrap();
     assert_eq!(bad_route.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn incomplete_tree_fetch_is_not_cached_and_recovery_refresh_succeeds() {
+    let mock = Arc::new(MockGitHub::new(2, 0));
+    mock.fail_tree_fetch.store(true, Ordering::SeqCst);
+    let (app, _) = build_test_app(test_config(2, 100), Arc::clone(&mock));
+
+    // First scan hits transient tree failure -> must NOT cache incomplete profile/repo!
+    let failed_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_scan.status(), StatusCode::OK);
+    let _ = body_text(failed_scan).await;
+
+    let cached_after_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_after_fail.status(), StatusCode::NOT_FOUND);
+
+    // GitHub recovers -> refresh scan succeeds and populates full technologies
+    mock.fail_tree_fetch.store(false, Ordering::SeqCst);
+    let recovered = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat&refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let _ = body_text(recovered).await;
+
+    let cached_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_ok.status(), StatusCode::OK);
+    let json: Value = serde_json::from_str(&body_text(cached_ok).await).unwrap();
+    assert_eq!(json["technologies"]["axum"], 2);
+}
+
+#[tokio::test]
+async fn spoofed_xff_cannot_bypass_rate_limit_in_direct_or_proxied_mode() {
+    // 1. Direct exposure (trust_proxy = false): rotating X-Forwarded-For still hits 429 on 3rd req
+    let (direct_app, _) = build_test_app(test_config(2, 2), Arc::new(MockGitHub::new(1, 0)));
+    for i in 1..=2 {
+        let r = direct_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/badge/demo.svg")
+                    .header("x-forwarded-for", format!("198.51.100.{i}"))
+                    .extension(ConnectInfo(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                        40000,
+                    )))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let blocked_direct = direct_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/badge/demo.svg")
+                .header("x-forwarded-for", "198.51.100.99")
+                .extension(ConnectInfo(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                    40000,
+                )))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_direct.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Trusted proxy mode: client spoofing leftmost XFF behind trusted 10.0.0.1 proxy
+    // cannot evade rate limiting because rightmost untrusted hop (203.0.113.55) is selected.
+    let mut proxy_cfg = test_config(2, 2);
+    proxy_cfg.trust_proxy = true;
+    let (proxy_app, _) = build_test_app(proxy_cfg, Arc::new(MockGitHub::new(1, 0)));
+    for i in 1..=2 {
+        let r = proxy_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/badge/demo.svg")
+                    .header("x-forwarded-for", format!("198.51.100.{i}, 203.0.113.55"))
+                    .extension(ConnectInfo(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        443,
+                    )))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let blocked_proxy = proxy_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/badge/demo.svg")
+                .header("x-forwarded-for", "198.51.100.250, 203.0.113.55")
+                .extension(ConnectInfo(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    443,
+                )))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_proxy.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn badge_if_none_match_supports_weak_etag_list_and_wildcard() {
+    let (app, _) = build_test_app(test_config(2, 100), Arc::new(MockGitHub::new(1, 0)));
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/badge/demo.svg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let etag = first
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    for header_val in [
+        format!("W/{etag}"),
+        format!("\"nope\", W/{etag}"),
+        "*".to_string(),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/badge/demo.svg")
+                    .header(header::IF_NONE_MATCH, header_val)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    }
 }

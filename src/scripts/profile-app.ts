@@ -1,6 +1,7 @@
 import { gsap } from 'gsap';
 import {
   PURE_LANGUAGES,
+  buildProfileUrl,
   getSkillIconId,
   getTechCategory,
   getTechRole,
@@ -133,7 +134,7 @@ export function initProfilePage(): void {
     errorActions.textContent = '';
 
     if (authStatus === 401 || authStatus === 403) {
-      const returnPath = `/${encodeURIComponent(username)}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+      const returnPath = buildProfileUrl(username, queryParams);
       const loginLink = el('a', 'btn btn-primary', 'Login with Private Scope');
       loginLink.href = `/api/auth/login?private=true&return_to=${encodeURIComponent(returnPath)}`;
       errorActions.appendChild(loginLink);
@@ -141,7 +142,7 @@ export function initProfilePage(): void {
       const publicParams = new URLSearchParams(queryParams);
       publicParams.delete('private');
       const publicLink = el('a', 'btn btn-secondary', 'Scan Public Only');
-      publicLink.href = `/${encodeURIComponent(username)}${publicParams.toString() ? `?${publicParams.toString()}` : ''}`;
+      publicLink.href = buildProfileUrl(username, publicParams);
       errorActions.appendChild(publicLink);
     } else {
       const homeLink = el('a', 'btn btn-secondary', 'Go back');
@@ -227,7 +228,7 @@ export function initProfilePage(): void {
         .slice(0, 8)
         .map(([tech, count]) => `- **${tech}** (${count} repo${count === 1 ? '' : 's'})`),
       '',
-      `[![StackScan Badge](${window.location.origin}/api/badge/${encodeURIComponent(data.profile.login)}.svg)](${window.location.origin}/${encodeURIComponent(data.profile.login)})`,
+      `[![StackScan Badge](${window.location.origin}/api/badge/${encodeURIComponent(data.profile.login)}.svg)](${window.location.origin}${buildProfileUrl(data.profile.login)})`,
     ].join('\n');
 
     const copyMdBtn = el('button', 'btn btn-secondary', 'Copy Markdown');
@@ -357,7 +358,7 @@ export function initProfilePage(): void {
     const updateBadgePreview = (): void => {
       const badgePath = `/api/badge/${encodeURIComponent(data.profile.login)}.svg?theme=${badgeTheme}&style=${badgeStyle}`;
       const absoluteBadge = `${window.location.origin}${badgePath}`;
-      const absoluteProfile = `${window.location.origin}/${encodeURIComponent(data.profile.login)}`;
+      const absoluteProfile = `${window.location.origin}${buildProfileUrl(data.profile.login)}`;
       badgeImg.src = badgePath;
       badgeSnippet.textContent = `[![StackScan](${absoluteBadge})](${absoluteProfile})`;
     };
@@ -696,23 +697,12 @@ export function initProfilePage(): void {
   }
 
   async function boot(): Promise<void> {
-    if (refresh) {
-      startSseScan();
-      return;
-    }
-
     try {
       const qs = queryParams.toString();
       const res = await fetch(
         `/api/profile/${encodeURIComponent(username)}${qs ? `?${qs}` : ''}`,
-        { credentials: 'same-origin' }
+        { credentials: 'same-origin', cache: 'no-cache' }
       );
-
-      if (res.ok) {
-        const cached = (await res.json()) as ProfileScanResult;
-        renderDashboard(cached);
-        return;
-      }
 
       if (res.status === 401 || res.status === 403) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -727,6 +717,19 @@ export function initProfilePage(): void {
       if (res.status === 400 || res.status === 429) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         showError('Request Blocked', errBody.error ?? 'Unable to scan this profile right now.');
+        return;
+      }
+
+      // On explicit refresh, start a live SSE rescan even when cached data exists,
+      // while preserving the 401/403 private authorization recovery check above.
+      if (refresh) {
+        startSseScan();
+        return;
+      }
+
+      if (res.ok) {
+        const cached = (await res.json()) as ProfileScanResult;
+        renderDashboard(cached);
         return;
       }
 

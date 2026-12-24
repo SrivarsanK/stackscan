@@ -120,16 +120,34 @@ impl AppState {
         connect_info: Option<&ConnectInfo<SocketAddr>>,
         headers: &HeaderMap,
     ) -> IpAddr {
-        if self.config.trust_proxy
-            && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next()
-            && let Ok(parsed) = first.trim().parse::<IpAddr>()
-        {
-            return parsed;
-        }
-        connect_info
+        let peer_ip = connect_info
             .map(|ci| ci.0.ip())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        if !self.config.is_trusted_proxy_peer(peer_ip) {
+            return peer_ip;
+        }
+
+        // Walk X-Forwarded-For right-to-left skipping trusted proxy hops so clients cannot spoof identity.
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let parsed_chain: Vec<IpAddr> = xff
+                .split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .collect();
+
+            if let Some(&client) = parsed_chain
+                .iter()
+                .rev()
+                .find(|&&ip| !self.config.is_trusted_proxy_peer(ip))
+            {
+                return client;
+            }
+            if let Some(&first) = parsed_chain.first() {
+                return first;
+            }
+        }
+
+        peer_ip
     }
 }
 

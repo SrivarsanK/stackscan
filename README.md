@@ -43,17 +43,17 @@ Embedded SQLite (WAL mode)             GitHub REST & Git Trees API
 
 - **Zero unsafe Rust (`#![forbid(unsafe_code)]`)** and zero tarball extraction surface (uses GitHub Git Trees + size-capped manifest fetches instead of untarring untrusted archives).
 - **Minimal OAuth scopes:** Requests `read:user` by default. `repo` scope is requested ONLY when a user explicitly opts into scanning their own private repositories. Never requests `user:follow`.
-- **Private cache isolation:** SQLite cache keys isolate `public` vs `private:<owner>` entries. Private scans require an HMAC-SHA256 signed `HttpOnly` session cookie verified against server-side SQLite sessions where `session.login == requested_username` and `has_private_scope == true`. Public endpoints and SVG badges never expose private repositories.
-- **OAuth CSRF & open redirect protection:** Cryptographically random 32-byte `state` nonce signed in an `HttpOnly` cookie and verified in constant time; `return_to` strictly limited to relative paths starting with a single `/`.
-- **CSRF-safe logout:** `POST /api/auth/logout` with `Sec-Fetch-Site` / `Origin` verification and server-side session revocation.
-- **Bounded concurrency & DoS guards:** `tokio::sync::Semaphore` caps in-flight repository scans (default 4), `?limit=` strictly clamped to `1..=50`, strict GitHub username regex validation, per-IP rate limiting (`429 Retry-After`), and security headers on every response.
+- **Private cache isolation & public visibility policy:** SQLite cache keys isolate `public` vs `private:<owner>` entries. Private scans require an HMAC-SHA256 signed `HttpOnly` session cookie verified against server-side SQLite sessions where `session.login == requested_username` and `has_private_scope == true`. Expired sessions are purged automatically on startup, login, and hourly maintenance. Public JSON and SVG badges serve cached public snapshots (`Cache-Control: public, max-age=300` for JSON, `max-age=3600` for SVG); running a public `refresh=true` scan invalidates all cached public snapshots for that handle at origin (downstream HTTP caches expire per their advertised `Cache-Control` TTL).
+- **OAuth CSRF & open redirect protection:** Cryptographically random 32-byte `state` nonce signed in an `HttpOnly; SameSite=Lax` cookie and verified in constant time; `return_to` strictly limited to relative paths starting with a single `/`.
+- **CSRF-safe logout with atomic revocation:** `POST /api/auth/logout` enforces `Sec-Fetch-Site` / `Origin` / `Referer` verification and propagates SQLite session revocation failures before clearing cookies or reporting success.
+- **Bounded concurrency & DoS guards:** `tokio::sync::Semaphore` caps in-flight repository scans (default 4), `?limit=` strictly clamped to `1..=50`, strict GitHub username regex validation, per-IP rate limiting (`429 Retry-After`) that ignores `X-Forwarded-For` unless `TRUST_PROXY=true` AND the socket peer is a verified proxy IP (`TRUSTED_PROXIES` or private/loopback hop), and security headers on every response.
 - **Zero-config demo mode:** Works out of the box without OAuth credentials via public GitHub scanning and the built-in offline `/demo` showcase (`/api/badge/demo.svg`).
 
 ## Local Development
 
 ### Prerequisites
 - Rust `1.97+` (`cargo`)
-- Node.js `22.12+` (`npm`)
+- Node.js `22.23.4+` (`npm`, required by Astro `7.5.3`)
 
 ### 1. Build the static Astro frontend
 ```bash
@@ -64,6 +64,8 @@ npm run build
 ### 2. Run the Rust server (serves both API and built UI)
 ```bash
 cp .env.example .env
+# Edit .env as needed; the Rust server automatically loads .env (and ../.env when started
+# from backend/), with process environment variables always taking precedence.
 cd backend
 STATIC_DIR=../dist DATABASE_PATH=../data/stackscan.db cargo run
 ```
@@ -79,7 +81,7 @@ docker build -t stackscan:local .
 docker run --rm -p 8080:8080 -v stackscan-data:/data stackscan:local
 ```
 
-Or deploy directly with `render.yaml` on Render (includes a persistent disk for SQLite WAL).
+Or deploy directly with `render.yaml` on Render (uses Render `starter` plan with a persistent disk for SQLite WAL; note that direct Docker runs default to `TRUST_PROXY=false` while `render.yaml` sets `TRUST_PROXY=true` behind Render's edge proxy).
 
 ## API Endpoints
 

@@ -1,7 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::Utc;
@@ -54,6 +55,7 @@ pub async fn me(
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> Result<Response, AppError> {
@@ -99,7 +101,8 @@ pub async fn login(
         urlencoding::encode(&state_nonce),
     );
 
-    let secure = state.config.cookie_secure_for(&headers);
+    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
+    let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let cookie = build_set_cookie(
         OAUTH_STATE_COOKIE_NAME,
         &state_cookie_val,
@@ -122,6 +125,7 @@ pub async fn login(
 
 pub async fn callback(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, AppError> {
@@ -197,10 +201,11 @@ pub async fn callback(
         access_token: token_exchange.access_token,
         expires_at,
     };
-    state.cache.save_session(&stored)?;
+    state.cache.save_session(&stored, now_secs)?;
 
     let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
-    let secure = state.config.cookie_secure_for(&headers);
+    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
+    let secure = state.config.cookie_secure_for(&headers, peer_ip);
 
     let session_cookie = build_set_cookie(
         SESSION_COOKIE_NAME,
@@ -227,6 +232,7 @@ pub async fn callback(
 
 pub async fn logout(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     validate_same_origin_post(&headers, &state.config.public_base_url)?;
@@ -236,10 +242,12 @@ pub async fn logout(
         && let Some(session_id) =
             verify_session_token(&state.config.session_secret, &raw_cookie, now_secs)
     {
-        let _ = state.cache.delete_session(&session_id);
+        // Propagate SQLite revocation failure so caller never treats failed revocation as success.
+        state.cache.delete_session(&session_id)?;
     }
 
-    let secure = state.config.cookie_secure_for(&headers);
+    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
+    let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let clear_session = build_clear_cookie(SESSION_COOKIE_NAME, secure);
     let clear_legacy_token = build_clear_cookie("github_token", secure);
     let clear_legacy_user = build_clear_cookie("github_user", secure);

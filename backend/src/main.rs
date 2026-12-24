@@ -33,6 +33,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &config.database_path,
         config.cache_ttl_secs,
     )?);
+    if let Ok(purged) = cache.purge_expired_sessions(chrono::Utc::now().timestamp())
+        && purged > 0
+    {
+        info!(purged, "Purged expired sessions on startup");
+    }
+
+    let cleanup_cache = Arc::clone(&cache);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = cleanup_cache.purge_expired_sessions(chrono::Utc::now().timestamp());
+        }
+    });
+
     let github: Arc<dyn GitHubClient> = Arc::new(ReqwestGitHubClient::new(
         config.github_api_base.clone(),
         config.github_oauth_base.clone(),

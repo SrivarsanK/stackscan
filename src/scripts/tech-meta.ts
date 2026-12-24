@@ -210,3 +210,21 @@ export function getSkillIconId(tech: string): string {
   const normalized = tech.toLowerCase().replace(/[^a-z0-9+-]/g, '');
   return SKILL_ICON_MAP[normalized] ?? normalized;
 }
+
+const RESERVED_PROFILE_SLUGS = new Set([
+  'health',
+  'profile',
+  'api',
+  'favicon.ico',
+  'favicon.svg',
+]);
+
+export function buildProfileUrl(username: string, params?: URLSearchParams): string {
+  const query = new URLSearchParams(params ? params.toString() : '');
+  if (RESERVED_PROFILE_SLUGS.has(username.toLowerCase())) {
+    query.set('username', username);
+    return `/profile?${query.toString()}`;
+  }
+  const qs = query.toString();
+  return `/${encodeURIComponent(username)}${qs ? `?${qs}` : ''}`;
+}

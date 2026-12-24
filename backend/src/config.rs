@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::env;
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 use axum::http::HeaderMap;
 use tracing::warn;
@@ -16,6 +18,7 @@ pub struct AppConfig {
     pub session_secret: Vec<u8>,
     pub cookie_secure: Option<bool>,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpAddr>,
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
     pub github_redirect_uri: String,
@@ -30,19 +33,25 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn from_env() -> Result<Self, AppError> {
-        let host = env_non_empty("HOST").unwrap_or_else(|| "0.0.0.0".to_string());
-        let port = env_parse::<u16>("PORT").unwrap_or(8080);
-        let public_base_url = env_non_empty("PUBLIC_BASE_URL")
+        let dotenv_vars = load_dotenv_fallback(&[Path::new(".env"), Path::new("../.env")]);
+        Self::from_env_with_fallback(&dotenv_vars)
+    }
+
+    pub fn from_env_with_fallback(dotenv: &HashMap<String, String>) -> Result<Self, AppError> {
+        let host = get_non_empty("HOST", dotenv).unwrap_or_else(|| "0.0.0.0".to_string());
+        let port = get_parse::<u16>("PORT", dotenv).unwrap_or(8080);
+        let public_base_url = get_non_empty("PUBLIC_BASE_URL", dotenv)
             .unwrap_or_else(|| format!("http://localhost:{port}"))
             .trim_end_matches('/')
             .to_string();
 
-        let database_path =
-            env_non_empty("DATABASE_PATH").unwrap_or_else(|| "data/stackscan.db".to_string());
-        let static_dir =
-            PathBuf::from(env_non_empty("STATIC_DIR").unwrap_or_else(|| "dist".to_string()));
+        let database_path = get_non_empty("DATABASE_PATH", dotenv)
+            .unwrap_or_else(|| "data/stackscan.db".to_string());
+        let static_dir = PathBuf::from(
+            get_non_empty("STATIC_DIR", dotenv).unwrap_or_else(|| "dist".to_string()),
+        );
 
-        let session_secret = match env_non_empty("SESSION_SECRET") {
+        let session_secret = match get_non_empty("SESSION_SECRET", dotenv) {
             Some(secret) => {
                 if secret.len() < 32 {
                     warn!(
@@ -63,38 +72,47 @@ impl AppConfig {
             }
         };
 
-        let cookie_secure =
-            env_non_empty("COOKIE_SECURE").and_then(|v| match v.to_ascii_lowercase().as_str() {
+        let cookie_secure = get_non_empty("COOKIE_SECURE", dotenv).and_then(|v| {
+            match v.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => Some(true),
                 "false" | "0" | "no" => Some(false),
                 _ => None,
-            });
+            }
+        });
 
-        let trust_proxy = env_bool("TRUST_PROXY", false);
-        let github_client_id = env_non_empty("GITHUB_CLIENT_ID");
-        let github_client_secret = env_non_empty("GITHUB_CLIENT_SECRET");
-        let github_redirect_uri = env_non_empty("GITHUB_REDIRECT_URI")
+        let trust_proxy = get_bool("TRUST_PROXY", false, dotenv);
+        let trusted_proxies = get_non_empty("TRUSTED_PROXIES", dotenv)
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let github_client_id = get_non_empty("GITHUB_CLIENT_ID", dotenv);
+        let github_client_secret = get_non_empty("GITHUB_CLIENT_SECRET", dotenv);
+        let github_redirect_uri = get_non_empty("GITHUB_REDIRECT_URI", dotenv)
             .unwrap_or_else(|| format!("{public_base_url}/api/auth/callback"));
-        let github_pat = env_non_empty("GITHUB_PAT");
-        let github_api_base = env_non_empty("GITHUB_API_BASE")
+        let github_pat = get_non_empty("GITHUB_PAT", dotenv);
+        let github_api_base = get_non_empty("GITHUB_API_BASE", dotenv)
             .unwrap_or_else(|| "https://api.github.com".to_string())
             .trim_end_matches('/')
             .to_string();
-        let github_oauth_base = env_non_empty("GITHUB_OAUTH_BASE")
+        let github_oauth_base = get_non_empty("GITHUB_OAUTH_BASE", dotenv)
             .unwrap_or_else(|| "https://github.com".to_string())
             .trim_end_matches('/')
             .to_string();
 
-        let max_concurrency = env_parse::<usize>("MAX_CONCURRENCY")
+        let max_concurrency = get_parse::<usize>("MAX_CONCURRENCY", dotenv)
             .unwrap_or(4)
             .clamp(1, 8);
-        let cache_ttl_secs = env_parse::<u64>("CACHE_TTL_SECS")
+        let cache_ttl_secs = get_parse::<u64>("CACHE_TTL_SECS", dotenv)
             .unwrap_or(86_400)
             .clamp(60, 7 * 86_400);
-        let rate_limit_per_min = env_parse::<u32>("RATE_LIMIT_PER_MIN")
+        let rate_limit_per_min = get_parse::<u32>("RATE_LIMIT_PER_MIN", dotenv)
             .unwrap_or(60)
             .clamp(5, 10_000);
-        let scan_rate_limit_per_min = env_parse::<u32>("SCAN_RATE_LIMIT_PER_MIN")
+        let scan_rate_limit_per_min = get_parse::<u32>("SCAN_RATE_LIMIT_PER_MIN", dotenv)
             .unwrap_or(15)
             .clamp(2, 1_000);
 
@@ -107,6 +125,7 @@ impl AppConfig {
             session_secret,
             cookie_secure,
             trust_proxy,
+            trusted_proxies,
             github_client_id,
             github_client_secret,
             github_redirect_uri,
@@ -125,15 +144,27 @@ impl AppConfig {
         self.github_client_id.is_some() && self.github_client_secret.is_some()
     }
 
+    /// Returns true only when proxy trust is enabled AND the socket peer is a verified proxy IP.
     #[must_use]
-    pub fn cookie_secure_for(&self, headers: &HeaderMap) -> bool {
+    pub fn is_trusted_proxy_peer(&self, peer: IpAddr) -> bool {
+        if !self.trust_proxy {
+            return false;
+        }
+        if !self.trusted_proxies.is_empty() {
+            return self.trusted_proxies.contains(&peer);
+        }
+        is_private_or_loopback(peer)
+    }
+
+    #[must_use]
+    pub fn cookie_secure_for(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
         if let Some(explicit) = self.cookie_secure {
             return explicit;
         }
         if self.public_base_url.starts_with("https://") {
             return true;
         }
-        if self.trust_proxy
+        if peer.is_some_and(|p| self.is_trusted_proxy_peer(p))
             && let Some(proto) = headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
@@ -147,20 +178,128 @@ impl AppConfig {
     }
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
-    env::var(key)
-        .ok()
+#[must_use]
+fn is_private_or_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Safe, thread-safe `.env` file parser that avoids unsafe `std::env::set_var` in Rust 2024.
+#[must_use]
+pub fn parse_dotenv_str(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = unquote_env_value(raw_val.trim());
+        map.insert(key.to_string(), val);
+    }
+    map
+}
+
+fn unquote_env_value(val: &str) -> String {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        return val[1..val.len() - 1].to_string();
+    }
+    val.split(" #").next().unwrap_or(val).trim().to_string()
+}
+
+fn load_dotenv_fallback(paths: &[&Path]) -> HashMap<String, String> {
+    for path in paths {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            return parse_dotenv_str(&content);
+        }
+    }
+    HashMap::new()
+}
+
+fn get_non_empty(key: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    if let Ok(val) = env::var(key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    dotenv
+        .get(key)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
-fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
-    env_non_empty(key).and_then(|v| v.parse::<T>().ok())
+fn get_parse<T: std::str::FromStr>(key: &str, dotenv: &HashMap<String, String>) -> Option<T> {
+    get_non_empty(key, dotenv).and_then(|v| v.parse::<T>().ok())
 }
 
-fn env_bool(key: &str, default: bool) -> bool {
-    match env_non_empty(key) {
+fn get_bool(key: &str, default: bool, dotenv: &HashMap<String, String>) -> bool {
+    match get_non_empty(key, dotenv) {
         Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
         None => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn parses_dotenv_comments_exports_and_quotes() {
+        let sample = r#"
+# Comment line
+PORT=9090
+export GITHUB_CLIENT_ID="cid_123"
+GITHUB_CLIENT_SECRET='sec_456'
+TRUST_PROXY=true # inline comment
+EMPTY_KEY=
+"#;
+        let parsed = parse_dotenv_str(sample);
+        assert_eq!(parsed.get("PORT").map(String::as_str), Some("9090"));
+        assert_eq!(
+            parsed.get("GITHUB_CLIENT_ID").map(String::as_str),
+            Some("cid_123")
+        );
+        assert_eq!(
+            parsed.get("GITHUB_CLIENT_SECRET").map(String::as_str),
+            Some("sec_456")
+        );
+        assert_eq!(parsed.get("TRUST_PROXY").map(String::as_str), Some("true"));
+        assert_eq!(parsed.get("EMPTY_KEY").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn verifies_trusted_proxy_peers_strictly() {
+        let mut cfg = AppConfig::from_env_with_fallback(&HashMap::new()).unwrap();
+        cfg.trust_proxy = false;
+        assert!(!cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        cfg.trust_proxy = true;
+        cfg.trusted_proxies.clear();
+        assert!(cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(!cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
+
+        cfg.trusted_proxies = vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))];
+        assert!(cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 }

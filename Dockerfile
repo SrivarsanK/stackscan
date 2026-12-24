@@ -15,7 +15,7 @@ WORKDIR /app/backend
 COPY backend/Cargo.toml backend/Cargo.lock ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -rf src
 COPY backend/src ./src
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 
 # Stage 3: Minimal non-root single-container runtime
 FROM debian:bookworm-slim AS runtime

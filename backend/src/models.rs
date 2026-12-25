@@ -62,6 +62,17 @@ pub struct ScanOptions {
 }
 
 impl ScanOptions {
+    /// Stable default public scan variant represented by `/api/badge/{username}.svg`.
+    #[must_use]
+    pub const fn canonical_badge() -> Self {
+        Self {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: crate::validation::DEFAULT_REPO_LIMIT,
+        }
+    }
+
     #[must_use]
     pub fn options_key(self) -> String {
         format!(

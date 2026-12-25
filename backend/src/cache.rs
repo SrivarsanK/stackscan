@@ -209,7 +209,11 @@ impl CacheStore {
              DROP TABLE IF EXISTS profile_invalidations;
 
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
-             CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);",
+             CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);
+             CREATE INDEX IF NOT EXISTS idx_repo_cache_public_scanned_at
+               ON repo_cache(scanned_at) WHERE visibility_scope = 'public';
+             CREATE INDEX IF NOT EXISTS idx_repo_cache_private_scanned_at
+               ON repo_cache(scanned_at) WHERE visibility_scope != 'public';",
         )
         .map_err(|e| AppError::Internal(format!("failed to initialize SQLite schema: {e}")))?;
 
@@ -244,9 +248,13 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to migrate profile_cache: {e}")))?;
         }
 
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_profile_cache_eviction ON profile_cache(scanned_at, generation)",
-            [],
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_profile_cache_eviction
+               ON profile_cache(scanned_at, generation);
+             CREATE INDEX IF NOT EXISTS idx_profile_cache_public_eviction
+               ON profile_cache(scanned_at, generation) WHERE scope = 'public';
+             CREATE INDEX IF NOT EXISTS idx_profile_cache_private_eviction
+               ON profile_cache(scanned_at, generation) WHERE scope != 'public';",
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
 
@@ -437,44 +445,20 @@ impl CacheStore {
         Ok(Some(parsed))
     }
 
-    /// Reads the freshest valid public profile cache entry for a username (used by SVG badge).
-    /// Filters out expired rows before ordering by monotonic generation so an expired
-    /// higher-generation variant can never hide a valid lower-generation variant.
+    /// Reads the canonical default public profile snapshot (`forks=false, archived=false, limit=30`)
+    /// used by `/api/badge/{username}.svg`, preventing narrower or filtered anonymous scans from
+    /// silently altering embedded badges.
     pub fn get_latest_public_profile(
         &self,
         username: &str,
         now_secs: i64,
     ) -> Result<Option<ProfileScanResult>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let user_key = username.to_ascii_lowercase();
-        let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
-
-        let _ = conn.execute(
-            "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = 'public' AND scanned_at < ?2",
-            params![user_key, cutoff],
-        );
-
-        let row: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM profile_cache
-                 WHERE username_lower = ?1 AND scope = 'public' AND scanned_at >= ?2
-                 ORDER BY generation DESC, scanned_at DESC LIMIT 1",
-                params![user_key, cutoff],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("badge cache query failed: {e}")))?;
-
-        let Some(payload_json) = row else {
-            return Ok(None);
-        };
-
-        let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
-            .map_err(|e| AppError::Internal(format!("corrupt cached badge json: {e}")))?;
-        Ok(Some(parsed))
+        self.get_profile(
+            username,
+            &CacheScope::Public,
+            ScanOptions::canonical_badge(),
+            now_secs,
+        )
     }
 
     pub fn set_profile(
@@ -1280,41 +1264,62 @@ mod tests {
     }
 
     #[test]
-    fn latest_public_profile_ignores_expired_higher_generation_variant() {
+    fn badge_lookup_uses_canonical_public_variant_ignoring_narrow_or_expired_variants() {
         let store = CacheStore::open(":memory:", 60).unwrap();
-        let opts_a = ScanOptions {
+        let canonical = ScanOptions::canonical_badge();
+        let narrow = ScanOptions {
             include_private: false,
             include_forks: false,
             include_archived: false,
-            limit: 30,
+            limit: 1,
         };
-        let opts_b = ScanOptions {
+        let forks_expired = ScanOptions {
             include_private: false,
             include_forks: true,
             include_archived: false,
             limit: 30,
         };
 
-        // Variant A (gen 1) finishes at t=200; Variant B (gen 2) finishes at t=100.
-        let lease_a = store.begin_scan("alice", &CacheScope::Public, opts_a);
-        let lease_b = store.begin_scan("alice", &CacheScope::Public, opts_b);
+        // 1. A narrow anonymous scan alone does NOT become the embedded badge representation.
+        let narrow_only = store.begin_scan("bob", &CacheScope::Public, narrow);
+        store
+            .set_profile_with_lease(&narrow_only, &sample_result("bob", "public"), 200)
+            .unwrap();
+        assert!(
+            store
+                .get_latest_public_profile("bob", 210)
+                .unwrap()
+                .is_none()
+        );
 
-        let mut res_a = sample_result("alice", "public");
-        res_a.technologies = BTreeMap::from([("valid-a".to_string(), 1)]);
-        let mut res_b = sample_result("alice", "public");
-        res_b.technologies = BTreeMap::from([("expired-b".to_string(), 1)]);
+        // 2. Canonical scan (gen 1) is NOT displaced by a newer narrow scan (gen 2) or expired variant (gen 3).
+        let lease_canonical = store.begin_scan("alice", &CacheScope::Public, canonical);
+        let lease_narrow = store.begin_scan("alice", &CacheScope::Public, narrow);
+        let lease_expired = store.begin_scan("alice", &CacheScope::Public, forks_expired);
 
-        store.set_profile_with_lease(&lease_a, &res_a, 200).unwrap();
-        store.set_profile_with_lease(&lease_b, &res_b, 100).unwrap();
-        drop(lease_a);
-        drop(lease_b);
+        let mut res_canonical = sample_result("alice", "public");
+        res_canonical.technologies = BTreeMap::from([("canonical-broad".to_string(), 10)]);
+        let mut res_narrow = sample_result("alice", "public");
+        res_narrow.technologies = BTreeMap::from([("narrow-hijack".to_string(), 1)]);
+        let mut res_expired = sample_result("alice", "public");
+        res_expired.technologies = BTreeMap::from([("expired-variant".to_string(), 1)]);
 
-        // At t=210 (TTL=60, cutoff=150), Variant B is expired while Variant A is still valid.
+        store
+            .set_profile_with_lease(&lease_canonical, &res_canonical, 200)
+            .unwrap();
+        store
+            .set_profile_with_lease(&lease_narrow, &res_narrow, 205)
+            .unwrap();
+        store
+            .set_profile_with_lease(&lease_expired, &res_expired, 100)
+            .unwrap();
+
         let latest = store
             .get_latest_public_profile("alice", 210)
             .unwrap()
-            .expect("valid lower-generation variant A must be returned");
-        assert!(latest.technologies.contains_key("valid-a"));
+            .expect("canonical public variant must be returned");
+        assert!(latest.technologies.contains_key("canonical-broad"));
+        assert!(!latest.technologies.contains_key("narrow-hijack"));
     }
 
     #[test]
@@ -1600,6 +1605,63 @@ mod tests {
                 .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(mode, 2);
+
+            // Assert directly on SQLite that startup pruning deleted the expired row
+            // (independent of lookup-time TTL filtering in get_profile).
+            let expired_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM profile_cache WHERE username_lower = 'expired'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(expired_rows, 0);
+
+            // Confirm partial indexes serve both public and private pool victim queries.
+            let plan = |sql: &str| -> String {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            let priv_prof_plan = plan(
+                "EXPLAIN QUERY PLAN SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+                 FROM profile_cache WHERE scope != 'public'
+                 ORDER BY scanned_at ASC, generation ASC LIMIT 1",
+            );
+            assert!(
+                priv_prof_plan.contains("idx_profile_cache_private_eviction"),
+                "expected private profile partial index, got: {priv_prof_plan}"
+            );
+            let pub_prof_plan = plan(
+                "EXPLAIN QUERY PLAN SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+                 FROM profile_cache WHERE scope = 'public'
+                 ORDER BY scanned_at ASC, generation ASC LIMIT 1",
+            );
+            assert!(
+                pub_prof_plan.contains("idx_profile_cache_public_eviction"),
+                "expected public profile partial index, got: {pub_prof_plan}"
+            );
+            let priv_repo_plan = plan(
+                "EXPLAIN QUERY PLAN SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
+                 FROM repo_cache WHERE visibility_scope != 'public'
+                 ORDER BY scanned_at ASC LIMIT 1",
+            );
+            assert!(
+                priv_repo_plan.contains("idx_repo_cache_private_scanned_at"),
+                "expected private repo partial index, got: {priv_repo_plan}"
+            );
+            let pub_repo_plan = plan(
+                "EXPLAIN QUERY PLAN SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
+                 FROM repo_cache WHERE visibility_scope = 'public'
+                 ORDER BY scanned_at ASC LIMIT 1",
+            );
+            assert!(
+                pub_repo_plan.contains("idx_repo_cache_public_scanned_at"),
+                "expected public repo partial index, got: {pub_repo_plan}"
+            );
         }
 
         let opts = ScanOptions {

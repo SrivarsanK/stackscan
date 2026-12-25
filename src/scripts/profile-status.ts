@@ -33,6 +33,13 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+let activeErrorCleanup: (() => void) | null = null;
+
+export function clearProfileErrorListeners(): void {
+  activeErrorCleanup?.();
+  activeErrorCleanup = null;
+}
+
 export function renderProfileErrorCard(
   els: ProfileErrorElements,
   username: string,
@@ -41,14 +48,14 @@ export function renderProfileErrorCard(
   message: string,
   options?: ProfileErrorOptions
 ): void {
+  clearProfileErrorListeners();
   const { loaderView, loaderHeading, errorCard, errorTitle, errorDesc, errorActions } = els;
   if (!errorCard || !errorTitle || !errorDesc || !errorActions) return;
 
   const isLocalRateLimited = Boolean(options?.isLocalRateLimited);
-  const isRateLimited =
-    !isLocalRateLimited &&
-    (Boolean(options?.isRateLimited) || message.toLowerCase().includes('github api rate limit'));
+  const isRateLimited = !isLocalRateLimited && Boolean(options?.isRateLimited);
   const authStatus = options?.authStatus;
+  const cleanups: Array<() => void> = [];
 
   errorCard.style.display = 'flex';
   const spinner = loaderView?.querySelector('.spinner') as HTMLElement | null;
@@ -69,14 +76,12 @@ export function renderProfileErrorCard(
     };
     applyDesc(rl?.reset);
     if (isRateLimited) {
-      window.addEventListener(
-        'stackscan:rate-limit',
-        (ev: Event) => {
-          const detail = (ev as CustomEvent<{ reset?: number }>).detail;
-          applyDesc(detail?.reset);
-        },
-        { once: true }
-      );
+      const onRateLimit = (ev: Event): void => {
+        const detail = (ev as CustomEvent<{ reset?: number }>).detail;
+        applyDesc(detail?.reset);
+      };
+      window.addEventListener('stackscan:rate-limit', onRateLimit);
+      cleanups.push(() => window.removeEventListener('stackscan:rate-limit', onRateLimit));
     }
   }
 
@@ -164,12 +169,16 @@ export function renderProfileErrorCard(
   };
 
   renderActions();
-  if (
-    !isLocalRateLimited &&
-    (isRateLimited || authStatus === 401 || authStatus === 403) &&
-    !getAuthState()
-  ) {
-    window.addEventListener('stackscan:auth', () => renderActions(), { once: true });
+  if (!isLocalRateLimited && (isRateLimited || authStatus === 401 || authStatus === 403)) {
+    const onAuth = (): void => renderActions();
+    window.addEventListener('stackscan:auth', onAuth);
+    cleanups.push(() => window.removeEventListener('stackscan:auth', onAuth));
+  }
+
+  if (cleanups.length > 0) {
+    activeErrorCleanup = () => {
+      for (const fn of cleanups) fn();
+    };
   }
 }
 

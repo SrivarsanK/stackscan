@@ -234,9 +234,6 @@ pub async fn callback(
     let expires_at = now_secs + SESSION_TTL_SECS;
     let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
 
-    let old_session_id = extract_cookie(&headers, SESSION_COOKIE_NAME)
-        .and_then(|raw| verify_session_token(&state.config.session_secret, &raw, now_secs));
-
     let stored = StoredSession {
         session_id: session_id.clone(),
         login: user_info.login,
@@ -245,9 +242,7 @@ pub async fn callback(
         access_token: token_exchange.access_token,
         expires_at,
     };
-    state
-        .cache
-        .replace_session(old_session_id.as_deref(), &stored, now_secs)?;
+    state.cache.save_session(&stored, now_secs)?;
 
     let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
     let secure = state.config.cookie_secure_for(&headers, peer_ip);

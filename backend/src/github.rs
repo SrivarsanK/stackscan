@@ -147,17 +147,32 @@ impl ReqwestGitHubClient {
         token.or(self.fallback_pat.as_deref())
     }
 
+    fn store_anon_rate_limit(&self, sample: GitHubRateLimit) {
+        let mut slot = self
+            .anon_rate_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Within a known reset window, GitHub core remaining never increases; keep the lower
+        // sample without refreshing its timestamp so late responses never overstate quota.
+        let keep_lower_same_window = matches!(
+            *slot,
+            Some((_, prev))
+                if sample.reset > 0
+                    && prev.reset == sample.reset
+                    && prev.remaining < sample.remaining
+        );
+        if !keep_lower_same_window {
+            *slot = Some((Instant::now(), sample));
+        }
+    }
+
     fn record_rate_limit(&self, user_token: Option<&str>, headers: &header::HeaderMap) {
         // Only cache the shared anonymous / server-PAT quota; never mix per-user session quotas.
         if user_token.is_some() {
             return;
         }
         if let Some(rl) = parse_rate_limit_headers(headers) {
-            let mut slot = self
-                .anon_rate_limit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some((Instant::now(), rl));
+            self.store_anon_rate_limit(rl);
         }
     }
 
@@ -250,7 +265,19 @@ pub fn parse_rate_limit_headers(headers: &header::HeaderMap) -> Option<GitHubRat
     })
 }
 
-fn map_github_status(status: StatusCode, headers: &header::HeaderMap, context: &str) -> AppError {
+fn body_indicates_rate_limit(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("secondary rate")
+        || lower.contains("abuse detection")
+}
+
+fn map_github_status(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    body: &str,
+    context: &str,
+) -> AppError {
     match status {
         StatusCode::NOT_FOUND => AppError::NotFound(format!("{context} not found on GitHub.")),
         StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited(
@@ -262,7 +289,8 @@ fn map_github_status(status: StatusCode, headers: &header::HeaderMap, context: &
                 .get("x-ratelimit-remaining")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.trim() == "0")
-                || headers.contains_key(header::RETRY_AFTER);
+                || headers.contains_key(header::RETRY_AFTER)
+                || body_indicates_rate_limit(body);
             if is_rate_limit {
                 AppError::RateLimited(
                     "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
@@ -283,6 +311,17 @@ fn map_github_status(status: StatusCode, headers: &header::HeaderMap, context: &
     }
 }
 
+async fn map_github_error_response(resp: reqwest::Response, context: &str) -> AppError {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = if status == StatusCode::FORBIDDEN {
+        resp.text().await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    map_github_status(status, &headers, &body, context)
+}
+
 #[async_trait]
 impl GitHubClient for ReqwestGitHubClient {
     async fn get_user_profile(
@@ -299,11 +338,7 @@ impl GitHubClient for ReqwestGitHubClient {
         self.record_rate_limit(token, resp.headers());
 
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                &format!("user @{username}"),
-            ));
+            return Err(map_github_error_response(resp, &format!("user @{username}")).await);
         }
 
         resp.json::<GitHubProfile>()
@@ -338,11 +373,9 @@ impl GitHubClient for ReqwestGitHubClient {
             self.record_rate_limit(token, resp.headers());
 
             if !resp.status().is_success() {
-                return Err(map_github_status(
-                    resp.status(),
-                    resp.headers(),
-                    &format!("repos for @{username}"),
-                ));
+                return Err(
+                    map_github_error_response(resp, &format!("repos for @{username}")).await,
+                );
             }
 
             let batch = resp
@@ -400,11 +433,9 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(BTreeMap::new());
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                &format!("{owner}/{repo} languages"),
-            ));
+            return Err(
+                map_github_error_response(resp, &format!("{owner}/{repo} languages")).await,
+            );
         }
 
         resp.json::<BTreeMap<String, u64>>()
@@ -439,11 +470,7 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(Vec::new());
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                &format!("{owner}/{repo} tree"),
-            ));
+            return Err(map_github_error_response(resp, &format!("{owner}/{repo} tree")).await);
         }
 
         let tree = resp
@@ -501,11 +528,7 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                &format!("{owner}/{repo}:{path}"),
-            ));
+            return Err(map_github_error_response(resp, &format!("{owner}/{repo}:{path}")).await);
         }
 
         if let Some(len) = resp.content_length()
@@ -597,11 +620,7 @@ impl GitHubClient for ReqwestGitHubClient {
             })?;
 
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                "authenticated user",
-            ));
+            return Err(map_github_error_response(resp, "authenticated user").await);
         }
 
         let scopes: Option<Vec<String>> = resp
@@ -645,11 +664,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .map_err(|e| AppError::Upstream(format!("GitHub rate limit request failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                resp.headers(),
-                "rate limit",
-            ));
+            return Err(map_github_error_response(resp, "rate limit").await);
         }
 
         let raw = resp
@@ -659,11 +674,7 @@ impl GitHubClient for ReqwestGitHubClient {
         let core = raw.resources.core;
 
         if token.is_none() {
-            let mut slot = self
-                .anon_rate_limit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some((Instant::now(), core));
+            self.store_anon_rate_limit(core);
         }
 
         Ok(core)
@@ -824,26 +835,67 @@ mod tests {
         };
         assert!(follow_scope.has_disallowed_pat_scopes());
 
-        // Distinguish rate-limit 403 from generic permission 403
+        // Distinguish rate-limit 403 (primary, Retry-After, and secondary body message) from permission 403
         let mut rl_headers = header::HeaderMap::new();
         rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert!(matches!(
-            map_github_status(StatusCode::FORBIDDEN, &rl_headers, "repo"),
+            map_github_status(StatusCode::FORBIDDEN, &rl_headers, "", "repo"),
             AppError::RateLimited(_)
         ));
 
         let mut retry_headers = header::HeaderMap::new();
         retry_headers.insert(header::RETRY_AFTER, "60".parse().unwrap());
         assert!(matches!(
-            map_github_status(StatusCode::FORBIDDEN, &retry_headers, "repo"),
+            map_github_status(StatusCode::FORBIDDEN, &retry_headers, "", "repo"),
             AppError::RateLimited(_)
         ));
 
         let mut perm_headers = header::HeaderMap::new();
         perm_headers.insert("x-ratelimit-remaining", "4950".parse().unwrap());
         assert!(matches!(
-            map_github_status(StatusCode::FORBIDDEN, &perm_headers, "repo"),
+            map_github_status(
+                StatusCode::FORBIDDEN,
+                &perm_headers,
+                r#"{"message":"You have exceeded a secondary rate limit."}"#,
+                "repo"
+            ),
+            AppError::RateLimited(_)
+        ));
+        assert!(matches!(
+            map_github_status(
+                StatusCode::FORBIDDEN,
+                &perm_headers,
+                r#"{"message":"Resource not accessible by integration"}"#,
+                "repo"
+            ),
             AppError::Forbidden(_)
         ));
+
+        // Same-window higher remaining sample never overwrites a lower sample
+        let client = ReqwestGitHubClient::new(
+            "https://api.github.com".to_string(),
+            "https://github.com".to_string(),
+            None,
+        )
+        .unwrap();
+        let future_reset = Utc::now().timestamp() + 3600;
+        client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 15,
+            reset: future_reset,
+        });
+        client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 20,
+            reset: future_reset,
+        });
+        assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 15);
+        // Newer reset window updates cleanly
+        client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 60,
+            reset: future_reset + 3600,
+        });
+        assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 60);
     }
 }

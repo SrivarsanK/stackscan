@@ -2292,3 +2292,89 @@ async fn isolated_quota_and_auth_limiters_do_not_starve_invalidation_or_token_lo
         .unwrap();
     assert_eq!(token_login.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn degraded_memory_cache_isolates_public_and_private_pools_and_never_persists_to_sqlite() {
+    use stackscan_server::cache::CacheLimits;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("degraded_isolation.db");
+    let db_str = db_path.to_str().unwrap();
+
+    let limits = CacheLimits {
+        max_public_profile_rows: 2,
+        max_public_profile_bytes: 1024 * 1024,
+        max_private_profile_rows: 2,
+        max_private_profile_bytes: 1024 * 1024,
+        max_public_repo_rows: 10,
+        max_public_repo_bytes: 1024 * 1024,
+        max_private_repo_rows: 10,
+        max_private_repo_bytes: 1024 * 1024,
+    };
+    let store = CacheStore::open_with_limits(db_str, 3600, limits).unwrap();
+    let opts = ScanOptions::canonical_badge();
+    let now = Utc::now().timestamp();
+
+    let make_degraded = |login: &str, scope: &str| ProfileScanResult {
+        profile: GitHubProfile {
+            login: login.to_string(),
+            name: None,
+            avatar_url: String::new(),
+            bio: None,
+            public_repos: 1,
+            html_url: format!("https://github.com/{login}"),
+        },
+        languages: BTreeMap::new(),
+        technologies: BTreeMap::from([("rust".to_string(), 1)]),
+        repos: vec![],
+        scanned_at: now * 1000,
+        scope: scope.to_string(),
+        demo: false,
+        degraded: true,
+        notice: Some("degraded".to_string()),
+    };
+
+    let priv_scope = CacheScope::PrivateOwner("alice".to_string());
+    store
+        .set_profile(
+            "alice",
+            &priv_scope,
+            opts,
+            &make_degraded("alice", "private"),
+            now,
+        )
+        .unwrap();
+
+    // Flood public degraded pool past its 2-row cap -> MUST NOT evict private degraded row!
+    for i in 0..5 {
+        let user = format!("pubuser{i}");
+        store
+            .set_profile(
+                &user,
+                &CacheScope::Public,
+                opts,
+                &make_degraded(&user, "public"),
+                now + i,
+            )
+            .unwrap();
+    }
+
+    assert!(
+        store
+            .get_profile("alice", &priv_scope, opts, now + 10)
+            .unwrap()
+            .is_some(),
+        "public degraded eviction must never evict private owner degraded snapshots"
+    );
+
+    // Reopening the same SQLite DB (simulating rollback/redeploy) sees zero degraded snapshots
+    drop(store);
+    let reopened = CacheStore::open_with_limits(db_str, 3600, limits).unwrap();
+    assert!(
+        reopened
+            .get_profile("pubuser4", &CacheScope::Public, opts, now + 10)
+            .unwrap()
+            .is_none(),
+        "degraded snapshots must not persist to SQLite across rollback/redeploy"
+    );
+}

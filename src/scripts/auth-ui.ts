@@ -44,6 +44,8 @@ let activeDrawerOptions: TokenDrawerOptions = {};
 let previouslyFocusedElement: HTMLElement | null = null;
 let drawerInitialized = false;
 let authStateVersion = 0;
+let rateLimitRequestSeq = 0;
+let drawerInstanceSeq = 0;
 
 function withRefreshParam(relativePath: string): string {
   const parsed = new URL(relativePath, window.location.origin);
@@ -118,6 +120,7 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
 
   if (!backdrop || !drawer) return;
 
+  drawerInstanceSeq += 1;
   activeDrawerOptions = options;
   previouslyFocusedElement =
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -153,6 +156,11 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
   }
   const toggleBtn = document.getElementById('token-drawer-toggle-vis');
   if (toggleBtn) toggleBtn.textContent = 'Show';
+  const submitBtn = document.getElementById('token-drawer-submit') as HTMLButtonElement | null;
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Connect & Unlock 5,000 req/hr';
+  }
 
   backdrop.classList.add('open');
   drawer.classList.add('open');
@@ -168,6 +176,7 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
 }
 
 export function closeTokenDrawer(): void {
+  drawerInstanceSeq += 1;
   const backdrop = document.getElementById('token-drawer-backdrop');
   const drawer = document.getElementById('token-drawer');
   const input = document.getElementById('token-drawer-input') as HTMLInputElement | null;
@@ -232,6 +241,7 @@ function renderNavbarAuthSlot(data: AuthMeResponse): void {
           logoutBtn.textContent = 'Retry Logout';
           return;
         }
+        authStateVersion += 1;
         window.__stackscanAuth = undefined;
         window.location.href = '/';
       } catch {
@@ -317,6 +327,8 @@ function renderRateLimitBadge(status: RateLimitStatus): void {
 }
 
 export async function refreshRateLimit(): Promise<RateLimitStatus | null> {
+  const reqAuthVersion = authStateVersion;
+  const reqSeq = ++rateLimitRequestSeq;
   try {
     const res = await fetch('/api/rate-limit', {
       credentials: 'same-origin',
@@ -324,6 +336,9 @@ export async function refreshRateLimit(): Promise<RateLimitStatus | null> {
     });
     if (!res.ok) return null;
     const status = (await res.json()) as RateLimitStatus;
+    if (reqAuthVersion !== authStateVersion || reqSeq !== rateLimitRequestSeq) {
+      return null;
+    }
     window.__stackscanRateLimit = status;
     renderRateLimitBadge(status);
     window.dispatchEvent(new CustomEvent('stackscan:rate-limit', { detail: status }));
@@ -447,6 +462,9 @@ function ensureDrawerWired(): void {
       return;
     }
 
+    const submitInstance = drawerInstanceSeq;
+    const submitOptions = { ...activeDrawerOptions };
+
     errorBox.textContent = '';
     errorBox.style.display = 'none';
     submitBtn.disabled = true;
@@ -466,11 +484,14 @@ function ensureDrawerWired(): void {
       };
 
       if (!res.ok || !body.authenticated || !body.user) {
-        errorBox.textContent =
-          body.error ?? 'Could not validate this token with GitHub. Check that it is active and public read-only.';
-        errorBox.style.display = 'block';
-        submitBtn.disabled = false;
-        submitBtn.textContent = originalLabel;
+        if (submitInstance === drawerInstanceSeq) {
+          errorBox.textContent =
+            body.error ??
+            'Could not validate this token with GitHub. Check that it is active and public read-only.';
+          errorBox.style.display = 'block';
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalLabel;
+        }
         return;
       }
 
@@ -484,24 +505,29 @@ function ensureDrawerWired(): void {
       window.__stackscanAuth = authData;
       renderNavbarAuthSlot(authData);
       window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
-      input.value = '';
+      void refreshRateLimit();
 
-      const opts = { ...activeDrawerOptions };
+      if (submitInstance !== drawerInstanceSeq) {
+        return;
+      }
+
+      input.value = '';
       closeTokenDrawer();
       submitBtn.disabled = false;
       submitBtn.textContent = originalLabel;
 
-      void refreshRateLimit();
-      if (opts.onSuccess) {
-        opts.onSuccess(authData);
-      } else if (opts.autoReloadWithRefresh) {
+      if (submitOptions.onSuccess) {
+        submitOptions.onSuccess(authData);
+      } else if (submitOptions.autoReloadWithRefresh) {
         reloadCurrentWithRefresh();
       }
     } catch {
-      errorBox.textContent = 'Network error while connecting token. Please retry.';
-      errorBox.style.display = 'block';
-      submitBtn.disabled = false;
-      submitBtn.textContent = originalLabel;
+      if (submitInstance === drawerInstanceSeq) {
+        errorBox.textContent = 'Network error while connecting token. Please retry.';
+        errorBox.style.display = 'block';
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalLabel;
+      }
     }
   });
 }

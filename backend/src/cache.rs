@@ -9,9 +9,103 @@ use tracing::warn;
 use crate::error::AppError;
 use crate::models::{ProfileScanResult, ScanOptions, StoredSession};
 
-/// Short freshness TTL for rate-limit-degraded metadata snapshots so repeated anonymous hits
-/// stay cached without locking out full deep manifest scans for 24 hours.
+/// Short freshness TTL for rate-limit-degraded metadata snapshots held in bounded memory
+/// so repeated anonymous hits stay fast without persisting reduced coverage to SQLite.
 pub const DEGRADED_CACHE_TTL_SECS: i64 = 600;
+const MAX_PUBLIC_DEGRADED_ROWS: usize = 200;
+const MAX_PUBLIC_DEGRADED_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PRIVATE_DEGRADED_ROWS: usize = 50;
+const MAX_PRIVATE_DEGRADED_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+struct DegradedEntry {
+    result: ProfileScanResult,
+    bytes: u64,
+    scanned_at: i64,
+}
+
+#[derive(Default)]
+struct DegradedPool {
+    entries: HashMap<(String, String, String), DegradedEntry>,
+    total_bytes: u64,
+}
+
+impl DegradedPool {
+    fn prune_expired(&mut self, cutoff: i64) {
+        self.entries.retain(|_, v| v.scanned_at >= cutoff);
+        self.total_bytes = self.entries.values().map(|v| v.bytes).sum();
+    }
+
+    fn insert(
+        &mut self,
+        key: (String, String, String),
+        entry: DegradedEntry,
+        max_rows: usize,
+        max_bytes: u64,
+        cutoff: i64,
+    ) -> bool {
+        self.prune_expired(cutoff);
+        if max_rows == 0 || entry.bytes > max_bytes {
+            return false;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.entries.len() >= max_rows
+            || self.total_bytes.saturating_add(entry.bytes) > max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.scanned_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.insert(key, entry);
+        true
+    }
+
+    fn remove(&mut self, key: &(String, String, String)) -> bool {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_user_public(&mut self, user_key: &str) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(u, s, _), _| !(u == user_key && s == "public"));
+        self.total_bytes = self.entries.values().map(|v| v.bytes).sum();
+        before.saturating_sub(self.entries.len())
+    }
+}
+
+/// Process-local degraded snapshot store with isolated public and private capacity pools.
+/// Never persisted to SQLite so rollbacks and SQLite 48 MiB budgets remain untouched.
+#[derive(Default)]
+struct DegradedStore {
+    public: DegradedPool,
+    private: DegradedPool,
+}
+
+impl DegradedStore {
+    fn pool_mut(&mut self, is_public: bool) -> &mut DegradedPool {
+        if is_public {
+            &mut self.public
+        } else {
+            &mut self.private
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
@@ -143,6 +237,7 @@ impl Drop for ScanLease {
 pub struct CacheStore {
     conn: Mutex<Connection>,
     fence: Arc<Mutex<FenceState>>,
+    degraded: Mutex<DegradedStore>,
     ttl_secs: u64,
     limits: CacheLimits,
 }
@@ -190,15 +285,6 @@ impl CacheStore {
                PRIMARY KEY (username_lower, scope, options_key)
              );
 
-             CREATE TABLE IF NOT EXISTS degraded_profile_cache (
-               username_lower TEXT NOT NULL,
-               scope TEXT NOT NULL,
-               options_key TEXT NOT NULL,
-               payload_json TEXT NOT NULL,
-               scanned_at INTEGER NOT NULL,
-               PRIMARY KEY (username_lower, scope, options_key)
-             );
-
              CREATE TABLE IF NOT EXISTS repo_cache (
                owner_lower TEXT NOT NULL,
                repo_lower TEXT NOT NULL,
@@ -222,8 +308,6 @@ impl CacheStore {
              DROP TABLE IF EXISTS profile_invalidations;
 
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
-             CREATE INDEX IF NOT EXISTS idx_degraded_profile_cache_scanned_at
-               ON degraded_profile_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_public_scanned_at
                ON repo_cache(scanned_at) WHERE visibility_scope = 'public';
@@ -278,7 +362,6 @@ impl CacheStore {
         // combined ceiling and maximize free headroom before any legacy auto_vacuum rebuild.
         let now_secs = Utc::now().timestamp();
         let cutoff = now_secs.saturating_sub(ttl_secs as i64);
-        let degraded_cutoff = now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(ttl_secs as i64));
         {
             let tx = conn.transaction().map_err(|e| {
                 AppError::Internal(format!("failed to begin startup rebalance tx: {e}"))
@@ -296,15 +379,6 @@ impl CacheStore {
             )
             .map_err(|e| {
                 AppError::Internal(format!("failed to prune expired startup profiles: {e}"))
-            })?;
-            tx.execute(
-                "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
-                params![degraded_cutoff],
-            )
-            .map_err(|e| {
-                AppError::Internal(format!(
-                    "failed to prune expired startup degraded profiles: {e}"
-                ))
             })?;
             tx.execute(
                 "DELETE FROM repo_cache WHERE scanned_at < ?1",
@@ -360,6 +434,7 @@ impl CacheStore {
                 next_gen: u64::try_from(max_gen).unwrap_or(0),
                 entries: HashMap::new(),
             })),
+            degraded: Mutex::new(DegradedStore::default()),
             ttl_secs,
             limits,
         })
@@ -480,33 +555,22 @@ impl CacheStore {
             return Ok(None);
         }
 
-        let degraded_row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT payload_json, scanned_at FROM degraded_profile_cache
-                 WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
-                params![user_key, scope_key, opt_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("degraded profile cache query failed: {e}")))?;
-
-        let Some((payload_json, scanned_at)) = degraded_row else {
+        let is_public = scope_key == "public";
+        let degraded_ttl = DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64);
+        let deg_key = (user_key, scope_key, opt_key);
+        let mut degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pool = degraded.pool_mut(is_public);
+        let Some(entry) = pool.entries.get(&deg_key) else {
             return Ok(None);
         };
-
-        let degraded_ttl = DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64);
-        if now_secs.saturating_sub(scanned_at) > degraded_ttl {
-            let _ = conn.execute(
-                "DELETE FROM degraded_profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
-                params![user_key, scope_key, opt_key],
-            );
+        if now_secs.saturating_sub(entry.scanned_at) > degraded_ttl {
+            pool.remove(&deg_key);
             return Ok(None);
         }
-
-        let parsed: ProfileScanResult = serde_json::from_str(&payload_json).map_err(|e| {
-            AppError::Internal(format!("corrupt cached degraded profile json: {e}"))
-        })?;
-        Ok(Some(parsed))
+        Ok(Some(entry.result.clone()))
     }
 
     /// Reads the canonical default public full-scan snapshot (`forks=false, archived=false, limit=30`)
@@ -583,29 +647,13 @@ impl CacheStore {
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
         let degraded_cutoff =
             now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64));
-        let gen_i64 = i64::try_from(lease.generation).unwrap_or(i64::MAX);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Internal(format!("failed to begin profile cache tx: {e}")))?;
 
-        tx.execute(
-            "DELETE FROM profile_cache WHERE scanned_at < ?1",
-            params![cutoff],
-        )
-        .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
-        tx.execute(
-            "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
-            params![degraded_cutoff],
-        )
-        .map_err(|e| {
-            AppError::Internal(format!("failed to prune expired degraded profiles: {e}"))
-        })?;
-
-        // Degraded metadata snapshots live in their own table (rollback-safe, invisible to public
-        // SVG badges, never downgrading a fresh full scan, and never advancing `variant_min_gen`
-        // so an in-flight full scan can still publish and upgrade the slot).
+        // Degraded metadata snapshots live strictly in bounded process-local memory with
+        // isolated public/private pools (zero SQLite disk growth, zero rollback interaction,
+        // invisible to canonical SVG badges, never downgrading fresh full scans, and never
+        // advancing `variant_min_gen` so in-flight full scans always win).
         if result.degraded {
-            let existing_full_ts: Option<i64> = tx
+            let existing_full_ts: Option<i64> = conn
                 .query_row(
                     "SELECT scanned_at FROM profile_cache
                      WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
@@ -623,78 +671,50 @@ impl CacheStore {
                 return Ok(false);
             }
 
-            // Cap degraded table within a compact fraction of the profile pool budget.
-            let max_deg_rows = (max_pool_rows / 4).max(1) as u64;
-            let max_deg_bytes = (max_pool_bytes / 4).max(new_bytes);
-            let (mut deg_count, mut deg_bytes): (u64, u64) = tx
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
-                     FROM degraded_profile_cache
-                     WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)",
-                    params![lease.username_lower, lease.scope_key, lease.options_key],
-                    |r| {
-                        Ok((
-                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                        ))
-                    },
+            let (max_deg_rows, max_deg_bytes) = if is_public {
+                (
+                    max_pool_rows.min(MAX_PUBLIC_DEGRADED_ROWS),
+                    max_pool_bytes.min(MAX_PUBLIC_DEGRADED_BYTES),
                 )
-                .map_err(|e| {
-                    AppError::Internal(format!("failed to inspect degraded profile cache: {e}"))
-                })?;
-
-            while deg_count >= max_deg_rows || deg_bytes.saturating_add(new_bytes) > max_deg_bytes {
-                let victim: Option<(i64, i64)> = tx
-                    .query_row(
-                        "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
-                         FROM degraded_profile_cache
-                         WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)
-                         ORDER BY scanned_at ASC
-                         LIMIT 1",
-                        params![lease.username_lower, lease.scope_key, lease.options_key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        AppError::Internal(format!(
-                            "failed to select degraded profile eviction victim: {e}"
-                        ))
-                    })?;
-                let Some((victim_rowid, victim_bytes)) = victim else {
-                    break;
-                };
-                tx.execute(
-                    "DELETE FROM degraded_profile_cache WHERE rowid = ?1",
-                    params![victim_rowid],
+            } else {
+                (
+                    max_pool_rows.min(MAX_PRIVATE_DEGRADED_ROWS),
+                    max_pool_bytes.min(MAX_PRIVATE_DEGRADED_BYTES),
                 )
-                .map_err(|e| {
-                    AppError::Internal(format!("failed to evict degraded profile row: {e}"))
-                })?;
-                deg_count = deg_count.saturating_sub(1);
-                deg_bytes = deg_bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
-            }
-
-            tx.execute(
-                "INSERT INTO degraded_profile_cache (username_lower, scope, options_key, payload_json, scanned_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(username_lower, scope, options_key)
-                 DO UPDATE SET payload_json = excluded.payload_json,
-                               scanned_at = excluded.scanned_at",
-                params![
-                    lease.username_lower,
-                    lease.scope_key,
-                    lease.options_key,
-                    payload_json,
-                    now_secs,
-                ],
-            )
-            .map_err(|e| AppError::Internal(format!("failed to save degraded profile cache: {e}")))?;
-
-            tx.commit().map_err(|e| {
-                AppError::Internal(format!("failed to commit degraded profile cache tx: {e}"))
-            })?;
-            return Ok(true);
+            };
+            let deg_key = (
+                lease.username_lower.clone(),
+                lease.scope_key.clone(),
+                lease.options_key.clone(),
+            );
+            let mut degraded = self
+                .degraded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inserted = degraded.pool_mut(is_public).insert(
+                deg_key,
+                DegradedEntry {
+                    result: result.clone(),
+                    bytes: new_bytes,
+                    scanned_at: now_secs,
+                },
+                max_deg_rows,
+                max_deg_bytes,
+                degraded_cutoff,
+            );
+            return Ok(inserted);
         }
+
+        let gen_i64 = i64::try_from(lease.generation).unwrap_or(i64::MAX);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin profile cache tx: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM profile_cache WHERE scanned_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
 
         let pool_sql = if is_public {
             "scope = 'public'"
@@ -773,17 +793,19 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to save profile cache: {e}")))?;
 
-        tx.execute(
-            "DELETE FROM degraded_profile_cache
-             WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
-            params![lease.username_lower, lease.scope_key, lease.options_key],
-        )
-        .map_err(|e| {
-            AppError::Internal(format!("failed to clear superseded degraded profile: {e}"))
-        })?;
-
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit profile cache tx: {e}")))?;
+
+        let deg_key = (
+            lease.username_lower.clone(),
+            lease.scope_key.clone(),
+            lease.options_key.clone(),
+        );
+        self.degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pool_mut(is_public)
+            .remove(&deg_key);
 
         if let Some(entry) = fence.entries.get_mut(&key) {
             entry
@@ -996,14 +1018,6 @@ impl CacheStore {
                 params![user_key],
             )
             .map_err(|e| AppError::Internal(format!("failed to invalidate public cache: {e}")))?;
-        let deleted_degraded = tx
-            .execute(
-                "DELETE FROM degraded_profile_cache WHERE username_lower = ?1 AND scope = 'public'",
-                params![user_key],
-            )
-            .map_err(|e| {
-                AppError::Internal(format!("failed to invalidate degraded public cache: {e}"))
-            })?;
         let deleted_repos = tx
             .execute(
                 "DELETE FROM repo_cache WHERE owner_lower = ?1 AND visibility_scope = 'public'",
@@ -1014,6 +1028,13 @@ impl CacheStore {
             })?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit invalidation tx: {e}")))?;
+
+        let deleted_degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .public
+            .remove_user_public(&user_key);
 
         let mut fence = self
             .fence
@@ -1049,14 +1070,6 @@ impl CacheStore {
                 params![cutoff],
             )
             .map_err(|e| AppError::Internal(format!("failed to purge expired profiles: {e}")))?;
-        let degraded = conn
-            .execute(
-                "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
-                params![degraded_cutoff],
-            )
-            .map_err(|e| {
-                AppError::Internal(format!("failed to purge expired degraded profiles: {e}"))
-            })?;
         let repos = conn
             .execute(
                 "DELETE FROM repo_cache WHERE scanned_at < ?1",
@@ -1065,7 +1078,17 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to purge expired repos: {e}")))?;
         conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(|e| AppError::Internal(format!("failed to reclaim SQLite free pages: {e}")))?;
-        Ok((profiles + degraded, repos))
+
+        let mut degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before_deg = degraded.public.entries.len() + degraded.private.entries.len();
+        degraded.public.prune_expired(degraded_cutoff);
+        degraded.private.prune_expired(degraded_cutoff);
+        let after_deg = degraded.public.entries.len() + degraded.private.entries.len();
+
+        Ok((profiles + before_deg.saturating_sub(after_deg), repos))
     }
 
     /// Removes all expired sessions independently of session lookup so tokens do not linger.

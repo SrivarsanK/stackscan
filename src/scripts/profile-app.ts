@@ -1,6 +1,7 @@
 import { gsap } from 'gsap';
 import { refreshRateLimit } from './auth-ui';
 import {
+  clearProfileErrorListeners,
   createDegradedModeBanner,
   renderProfileErrorCard,
   type ProfileErrorOptions,
@@ -146,6 +147,7 @@ export function initProfilePage(): void {
   }
 
   function renderDashboard(data: ProfileScanResult): void {
+    clearProfileErrorListeners();
     loaderView!.style.display = 'none';
     dashboardView!.style.display = 'block';
     dashboardView!.textContent = '';
@@ -308,13 +310,10 @@ export function initProfilePage(): void {
       const topPrimaryCount = sortedPrimary[0]?.[1] ?? 0;
       langGroup.appendChild(el('span', 'bento-main-value', topPrimary));
       if (topPrimaryCount > 0) {
-        langGroup.appendChild(
-          el(
-            'span',
-            'bento-sub-value',
-            `${topPrimaryCount} of ${data.repos.length} repos (byte volume unmeasured in fast mode)`
-          )
-        );
+        const subText = data.degraded
+          ? `${topPrimaryCount} of ${data.repos.length} repos (byte volume unmeasured in fast mode)`
+          : `${topPrimaryCount} of ${data.repos.length} repos (byte measurements unavailable)`;
+        langGroup.appendChild(el('span', 'bento-sub-value', subText));
       }
     }
     langCard.appendChild(langGroup);
@@ -787,7 +786,7 @@ export function initProfilePage(): void {
     es.addEventListener('error', (ev) => {
       es.close();
       void refreshRateLimit();
-      let msg = 'Scan failed or GitHub API rate limit was reached.';
+      let msg = 'Scan failed. The connection to the scan stream was closed.';
       let isRateLimited = false;
       try {
         const raw = (ev as MessageEvent<string>).data;

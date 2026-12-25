@@ -9,6 +9,113 @@ use tracing::warn;
 use crate::error::AppError;
 use crate::models::{ProfileScanResult, ScanOptions, StoredSession};
 
+/// Short freshness TTL for rate-limit-degraded metadata snapshots held in bounded memory
+/// so repeated anonymous hits stay fast without persisting reduced coverage to SQLite.
+pub const DEGRADED_CACHE_TTL_SECS: i64 = 600;
+const MAX_PUBLIC_DEGRADED_ROWS: usize = 200;
+const MAX_PUBLIC_DEGRADED_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PRIVATE_DEGRADED_ROWS: usize = 50;
+const MAX_PRIVATE_DEGRADED_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PAT_SESSIONS_PER_LOGIN: usize = 4;
+
+#[derive(Clone)]
+struct DegradedEntry {
+    result: ProfileScanResult,
+    bytes: u64,
+    scanned_at: i64,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct DegradedPool {
+    entries: HashMap<(String, String, String), DegradedEntry>,
+    total_bytes: u64,
+}
+
+impl DegradedPool {
+    fn prune_expired(&mut self, cutoff: i64) {
+        self.entries.retain(|_, v| v.scanned_at >= cutoff);
+        self.total_bytes = self.entries.values().map(|v| v.bytes).sum();
+    }
+
+    fn insert(
+        &mut self,
+        key: (String, String, String),
+        entry: DegradedEntry,
+        max_rows: usize,
+        max_bytes: u64,
+        cutoff: i64,
+    ) -> bool {
+        self.prune_expired(cutoff);
+        if max_rows == 0 || entry.bytes > max_bytes {
+            return false;
+        }
+        // Preserve monotonic generation order between overlapping degraded scans without
+        // advancing the full-scan `variant_min_gen` fence.
+        if let Some(prev) = self.entries.get(&key)
+            && entry.generation < prev.generation
+        {
+            return false;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.entries.len() >= max_rows
+            || self.total_bytes.saturating_add(entry.bytes) > max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.scanned_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.insert(key, entry);
+        true
+    }
+
+    fn remove(&mut self, key: &(String, String, String)) -> bool {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_user_public(&mut self, user_key: &str) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(u, s, _), _| !(u == user_key && s == "public"));
+        self.total_bytes = self.entries.values().map(|v| v.bytes).sum();
+        before.saturating_sub(self.entries.len())
+    }
+}
+
+/// Process-local degraded snapshot store with isolated public and private capacity pools.
+/// Never persisted to SQLite so rollbacks and SQLite 48 MiB budgets remain untouched.
+#[derive(Default)]
+struct DegradedStore {
+    public: DegradedPool,
+    private: DegradedPool,
+}
+
+impl DegradedStore {
+    fn pool_mut(&mut self, is_public: bool) -> &mut DegradedPool {
+        if is_public {
+            &mut self.public
+        } else {
+            &mut self.private
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
     Public,
@@ -47,6 +154,7 @@ pub struct CacheLimits {
     pub max_public_repo_bytes: u64,
     pub max_private_repo_rows: usize,
     pub max_private_repo_bytes: u64,
+    pub max_pat_sessions: usize,
 }
 
 impl Default for CacheLimits {
@@ -63,6 +171,9 @@ impl Default for CacheLimits {
             max_public_repo_bytes: 12 * 1024 * 1024,
             max_private_repo_rows: 2_000,
             max_private_repo_bytes: 4 * 1024 * 1024,
+            // Hard cap on public PAT-backed sessions isolated from OAuth sessions so repeated
+            // PAT submissions can never exhaust persistent SQLite storage needed for OAuth.
+            max_pat_sessions: 256,
         }
     }
 }
@@ -99,8 +210,12 @@ struct ScopeFence {
     active_scans: usize,
     /// Minimum generation allowed to publish ANY profile variant or repo entry in this scope.
     scope_min_gen: u64,
-    /// Minimum generation allowed to publish a specific `options_key` variant.
+    /// Minimum generation allowed to publish a full snapshot for a specific `options_key` variant.
     variant_min_gen: HashMap<String, u64>,
+    /// Separate minimum generation for degraded snapshots so eviction from a small degraded pool
+    /// never allows an older overlapping degraded scan to overwrite a newer one, while still
+    /// allowing an older full scan to upgrade a degraded snapshot.
+    degraded_variant_min_gen: HashMap<String, u64>,
 }
 
 /// RAII generation lease held by an in-flight scan. Automatically retires the per-scope
@@ -139,6 +254,7 @@ impl Drop for ScanLease {
 pub struct CacheStore {
     conn: Mutex<Connection>,
     fence: Arc<Mutex<FenceState>>,
+    degraded: Mutex<DegradedStore>,
     ttl_secs: u64,
     limits: CacheLimits,
 }
@@ -206,9 +322,21 @@ impl CacheStore {
                expires_at INTEGER NOT NULL
              );
 
+             -- Dedicated PAT session store isolated from OAuth `sessions` so rollbacks to
+             -- older binaries never read or transmit saved visitor PATs under legacy clients.
+             CREATE TABLE IF NOT EXISTS pat_sessions (
+               session_id TEXT PRIMARY KEY,
+               login TEXT NOT NULL,
+               avatar_url TEXT NOT NULL,
+               access_token TEXT NOT NULL,
+               expires_at INTEGER NOT NULL
+             );
+
              DROP TABLE IF EXISTS profile_invalidations;
 
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_pat_sessions_expires_at ON pat_sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_pat_sessions_login ON pat_sessions(lower(login));
              CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_public_scanned_at
                ON repo_cache(scanned_at) WHERE visibility_scope = 'public';
@@ -258,6 +386,28 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
 
+        // Clean up any legacy PAT rows stored in OAuth `sessions` by an intermediate dev schema
+        // (`session_kind = 'pat'`) before `get_session` can read them, ensuring PAT credentials
+        // stay strictly isolated inside `pat_sessions` and subject to PAT pool limits.
+        let mut has_legacy_session_kind = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)").map_err(|e| {
+                AppError::Internal(format!("failed to inspect sessions schema: {e}"))
+            })?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| AppError::Internal(format!("failed to read sessions schema: {e}")))?;
+            for col in cols {
+                if col
+                    .map_err(|e| AppError::Internal(format!("schema column error: {e}")))?
+                    .eq_ignore_ascii_case("session_kind")
+                {
+                    has_legacy_session_kind = true;
+                    break;
+                }
+            }
+        }
+
         // Prune expired rows and rebalance all four cache pools (public/private profiles and repos)
         // against the configured limits on startup so upgraded volumes immediately respect the
         // combined ceiling and maximize free headroom before any legacy auto_vacuum rebuild.
@@ -267,12 +417,26 @@ impl CacheStore {
             let tx = conn.transaction().map_err(|e| {
                 AppError::Internal(format!("failed to begin startup rebalance tx: {e}"))
             })?;
+            if has_legacy_session_kind {
+                tx.execute("DELETE FROM sessions WHERE session_kind = 'pat'", [])
+                    .map_err(|e| {
+                        AppError::Internal(format!(
+                            "failed to remove legacy PAT rows from sessions: {e}"
+                        ))
+                    })?;
+            }
             tx.execute(
                 "DELETE FROM sessions WHERE expires_at <= ?1",
                 params![now_secs],
             )
             .map_err(|e| {
                 AppError::Internal(format!("failed to prune expired startup sessions: {e}"))
+            })?;
+            // Clear all PAT quota sessions on startup while preserving persistent OAuth `sessions`.
+            // Ensures rollback to a legacy binary (whose Logout only deletes from `sessions`)
+            // followed by redeploy can never resurrect any pre-rollback PAT cookie.
+            tx.execute("DELETE FROM pat_sessions", []).map_err(|e| {
+                AppError::Internal(format!("failed to clear startup PAT sessions: {e}"))
             })?;
             tx.execute(
                 "DELETE FROM profile_cache WHERE scanned_at < ?1",
@@ -335,6 +499,7 @@ impl CacheStore {
                 next_gen: u64::try_from(max_gen).unwrap_or(0),
                 entries: HashMap::new(),
             })),
+            degraded: Mutex::new(DegradedStore::default()),
             ttl_secs,
             limits,
         })
@@ -410,6 +575,17 @@ impl CacheStore {
         options: ScanOptions,
         now_secs: i64,
     ) -> Result<Option<ProfileScanResult>, AppError> {
+        self.get_profile_inner(username, scope, options, now_secs, true)
+    }
+
+    fn get_profile_inner(
+        &self,
+        username: &str,
+        scope: &CacheScope,
+        options: ScanOptions,
+        now_secs: i64,
+        allow_degraded: bool,
+    ) -> Result<Option<ProfileScanResult>, AppError> {
         let conn = self
             .conn
             .lock()
@@ -428,36 +604,53 @@ impl CacheStore {
             .optional()
             .map_err(|e| AppError::Internal(format!("profile cache query failed: {e}")))?;
 
-        let Some((payload_json, scanned_at)) = row else {
-            return Ok(None);
-        };
-
-        if now_secs.saturating_sub(scanned_at) > self.ttl_secs as i64 {
+        if let Some((payload_json, scanned_at)) = row {
+            if now_secs.saturating_sub(scanned_at) <= self.ttl_secs as i64 {
+                let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
+                    .map_err(|e| AppError::Internal(format!("corrupt cached profile json: {e}")))?;
+                return Ok(Some(parsed));
+            }
             let _ = conn.execute(
                 "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
                 params![user_key, scope_key, opt_key],
             );
+        }
+
+        if !allow_degraded {
             return Ok(None);
         }
 
-        let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
-            .map_err(|e| AppError::Internal(format!("corrupt cached profile json: {e}")))?;
-        Ok(Some(parsed))
+        let is_public = scope_key == "public";
+        let degraded_ttl = DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64);
+        let deg_key = (user_key, scope_key, opt_key);
+        let mut degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pool = degraded.pool_mut(is_public);
+        let Some(entry) = pool.entries.get(&deg_key) else {
+            return Ok(None);
+        };
+        if now_secs.saturating_sub(entry.scanned_at) > degraded_ttl {
+            pool.remove(&deg_key);
+            return Ok(None);
+        }
+        Ok(Some(entry.result.clone()))
     }
 
-    /// Reads the canonical default public profile snapshot (`forks=false, archived=false, limit=30`)
-    /// used by `/api/badge/{username}.svg`, preventing narrower or filtered anonymous scans from
-    /// silently altering embedded badges.
+    /// Reads the canonical default public full-scan snapshot (`forks=false, archived=false, limit=30`)
+    /// used by `/api/badge/{username}.svg`. Never serves degraded metadata snapshots or filtered variants.
     pub fn get_latest_public_profile(
         &self,
         username: &str,
         now_secs: i64,
     ) -> Result<Option<ProfileScanResult>, AppError> {
-        self.get_profile(
+        self.get_profile_inner(
             username,
             &CacheScope::Public,
             ScanOptions::canonical_badge(),
             now_secs,
+            false,
         )
     }
 
@@ -517,6 +710,85 @@ impl CacheStore {
         }
 
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
+        let degraded_cutoff =
+            now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64));
+
+        // Degraded metadata snapshots live strictly in bounded process-local memory with
+        // isolated public/private pools (zero SQLite disk growth, zero rollback interaction,
+        // invisible to canonical SVG badges, never downgrading fresh full scans, and never
+        // advancing `variant_min_gen` so in-flight full scans always win).
+        if result.degraded {
+            if let Some(entry) = fence.entries.get(&key)
+                && entry
+                    .degraded_variant_min_gen
+                    .get(&lease.options_key)
+                    .is_some_and(|&min_g| lease.generation < min_g)
+            {
+                return Ok(false);
+            }
+
+            let existing_full_ts: Option<i64> = conn
+                .query_row(
+                    "SELECT scanned_at FROM profile_cache
+                     WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                    params![lease.username_lower, lease.scope_key, lease.options_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to inspect existing profile cache: {e}"))
+                })?;
+
+            if existing_full_ts
+                .is_some_and(|ts| now_secs.saturating_sub(ts) <= self.ttl_secs as i64)
+            {
+                return Ok(false);
+            }
+
+            let (max_deg_rows, max_deg_bytes) = if is_public {
+                (
+                    max_pool_rows.min(MAX_PUBLIC_DEGRADED_ROWS),
+                    max_pool_bytes.min(MAX_PUBLIC_DEGRADED_BYTES),
+                )
+            } else {
+                (
+                    max_pool_rows.min(MAX_PRIVATE_DEGRADED_ROWS),
+                    max_pool_bytes.min(MAX_PRIVATE_DEGRADED_BYTES),
+                )
+            };
+            let deg_key = (
+                lease.username_lower.clone(),
+                lease.scope_key.clone(),
+                lease.options_key.clone(),
+            );
+            let mut degraded = self
+                .degraded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inserted = degraded.pool_mut(is_public).insert(
+                deg_key,
+                DegradedEntry {
+                    result: result.clone(),
+                    bytes: new_bytes,
+                    scanned_at: now_secs,
+                    generation: lease.generation,
+                },
+                max_deg_rows,
+                max_deg_bytes,
+                degraded_cutoff,
+            );
+            if inserted && let Some(entry) = fence.entries.get_mut(&key) {
+                let min_deg = entry
+                    .degraded_variant_min_gen
+                    .entry(lease.options_key.clone())
+                    .or_insert(0);
+                if lease.generation > *min_deg {
+                    *min_deg = lease.generation;
+                }
+            }
+            return Ok(inserted);
+        }
+
         let gen_i64 = i64::try_from(lease.generation).unwrap_or(i64::MAX);
         let tx = conn
             .transaction()
@@ -607,6 +879,17 @@ impl CacheStore {
 
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit profile cache tx: {e}")))?;
+
+        let deg_key = (
+            lease.username_lower.clone(),
+            lease.scope_key.clone(),
+            lease.options_key.clone(),
+        );
+        self.degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pool_mut(is_public)
+            .remove(&deg_key);
 
         if let Some(entry) = fence.entries.get_mut(&key) {
             entry
@@ -830,6 +1113,13 @@ impl CacheStore {
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit invalidation tx: {e}")))?;
 
+        let deleted_degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .public
+            .remove_user_public(&user_key);
+
         let mut fence = self
             .fence
             .lock()
@@ -844,7 +1134,7 @@ impl CacheStore {
         }
 
         Ok(InvalidationCounts {
-            deleted_profiles,
+            deleted_profiles: deleted_profiles + deleted_degraded,
             deleted_repos,
         })
     }
@@ -852,6 +1142,8 @@ impl CacheStore {
     /// Removes expired profile and repo cache snapshots and reclaims free pages / WAL space.
     pub fn purge_expired_cache(&self, now_secs: i64) -> Result<(usize, usize), AppError> {
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
+        let degraded_cutoff =
+            now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64));
         let conn = self
             .conn
             .lock()
@@ -870,7 +1162,17 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to purge expired repos: {e}")))?;
         conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(|e| AppError::Internal(format!("failed to reclaim SQLite free pages: {e}")))?;
-        Ok((profiles, repos))
+
+        let mut degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before_deg = degraded.public.entries.len() + degraded.private.entries.len();
+        degraded.public.prune_expired(degraded_cutoff);
+        degraded.private.prune_expired(degraded_cutoff);
+        let after_deg = degraded.public.entries.len() + degraded.private.entries.len();
+
+        Ok((profiles + before_deg.saturating_sub(after_deg), repos))
     }
 
     /// Removes all expired sessions independently of session lookup so tokens do not linger.
@@ -879,26 +1181,37 @@ impl CacheStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = conn
+        let removed_oauth = conn
             .execute(
                 "DELETE FROM sessions WHERE expires_at <= ?1",
                 params![now_secs],
             )
             .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
-        Ok(removed)
+        let removed_pat = conn
+            .execute(
+                "DELETE FROM pat_sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to purge expired PAT sessions: {e}"))
+            })?;
+        Ok(removed_oauth + removed_pat)
     }
 
     pub fn save_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin session tx: {e}")))?;
+        tx.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
             params![now_secs],
         )
         .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(session_id) DO UPDATE SET
@@ -917,6 +1230,81 @@ impl CacheStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to store session: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit session tx: {e}")))?;
+        Ok(())
+    }
+
+    /// Stores a public PAT-backed session in the isolated `pat_sessions` SQLite table.
+    /// Keyed strictly by `session_id` (matching OAuth semantics so concurrent or multi-browser
+    /// connections for the same login never invalidate one another), bounded by both per-login
+    /// and global non-evicting capacity caps (`503` when full after purging expired rows),
+    /// and cleared on startup so rollbacks can never resurrect pre-rollback PAT cookies.
+    pub fn save_pat_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
+        let login_lower = session.login.to_ascii_lowercase();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin PAT session tx: {e}")))?;
+        let expired_deleted = tx
+            .execute(
+                "DELETE FROM pat_sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to purge expired PAT sessions: {e}"))
+            })?;
+
+        let login_pat_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pat_sessions WHERE lower(login) = ?1",
+                params![login_lower],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to count per-login PAT sessions: {e}"))
+            })?;
+        let total_pat_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM pat_sessions", [], |r| r.get(0))
+            .map_err(|e| AppError::Internal(format!("failed to count PAT sessions: {e}")))?;
+        let global_cap = self.limits.max_pat_sessions.max(1);
+        let per_login_cap = MAX_PAT_SESSIONS_PER_LOGIN.min(global_cap);
+
+        if usize::try_from(login_pat_count.max(0)).unwrap_or(usize::MAX) >= per_login_cap
+            || usize::try_from(total_pat_count.max(0)).unwrap_or(usize::MAX) >= global_cap
+        {
+            tx.commit()
+                .map_err(|e| AppError::Internal(format!("failed to commit PAT cleanup tx: {e}")))?;
+            if expired_deleted > 0 {
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
+            }
+            return Err(AppError::ServiceUnavailable(
+                "Active GitHub token session capacity is full. Please log out of an existing token session, sign in with GitHub OAuth, or retry later."
+                    .to_string(),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO pat_sessions (session_id, login, avatar_url, access_token, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session.session_id,
+                session.login,
+                session.avatar_url,
+                session.access_token,
+                session.expires_at,
+            ],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to store PAT session: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit PAT session tx: {e}")))?;
+
+        if expired_deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
+        }
         Ok(())
     }
 
@@ -925,11 +1313,23 @@ impl CacheStore {
         session_id: &str,
         now_secs: i64,
     ) -> Result<Option<StoredSession>, AppError> {
+        Ok(self
+            .get_session_with_kind(session_id, now_secs)?
+            .map(|(sess, _)| sess))
+    }
+
+    /// Returns `(session, is_pat_session)` so callers enforcing OAuth-only actions (such as
+    /// public cache withdrawal) can distinguish OAuth sessions from quota-only PAT sessions.
+    pub fn get_session_with_kind(
+        &self,
+        session_id: &str,
+        now_secs: i64,
+    ) -> Result<Option<(StoredSession, bool)>, AppError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row: Option<(String, String, String, i64, String, i64)> = conn
+        let oauth_row: Option<(String, String, String, i64, String, i64)> = conn
             .query_row(
                 "SELECT session_id, login, avatar_url, has_private_scope, access_token, expires_at
                  FROM sessions WHERE session_id = ?1",
@@ -948,28 +1348,62 @@ impl CacheStore {
             .optional()
             .map_err(|e| AppError::Internal(format!("session query failed: {e}")))?;
 
-        let Some((session_id, login, avatar_url, has_private_scope, access_token, expires_at)) =
-            row
-        else {
+        if let Some((session_id, login, avatar_url, has_private_scope, access_token, expires_at)) =
+            oauth_row
+        {
+            if expires_at <= now_secs {
+                let _ = conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                );
+                return Ok(None);
+            }
+            return Ok(Some((
+                StoredSession {
+                    session_id,
+                    login,
+                    avatar_url,
+                    has_private_scope: has_private_scope != 0,
+                    access_token,
+                    expires_at,
+                },
+                false,
+            )));
+        }
+
+        let pat_row: Option<(String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT session_id, login, avatar_url, access_token, expires_at
+                 FROM pat_sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("PAT session query failed: {e}")))?;
+
+        let Some((session_id, login, avatar_url, access_token, expires_at)) = pat_row else {
             return Ok(None);
         };
 
         if expires_at <= now_secs {
             let _ = conn.execute(
-                "DELETE FROM sessions WHERE session_id = ?1",
+                "DELETE FROM pat_sessions WHERE session_id = ?1",
                 params![session_id],
             );
             return Ok(None);
         }
 
-        Ok(Some(StoredSession {
-            session_id,
-            login,
-            avatar_url,
-            has_private_scope: has_private_scope != 0,
-            access_token,
-            expires_at,
-        }))
+        Ok(Some((
+            StoredSession {
+                session_id,
+                login,
+                avatar_url,
+                has_private_scope: false,
+                access_token,
+                expires_at,
+            },
+            true,
+        )))
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<(), AppError> {
@@ -982,6 +1416,11 @@ impl CacheStore {
             params![session_id],
         )
         .map_err(|e| AppError::Internal(format!("failed to delete session: {e}")))?;
+        conn.execute(
+            "DELETE FROM pat_sessions WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to delete PAT session: {e}")))?;
         Ok(())
     }
 }
@@ -1109,6 +1548,8 @@ mod tests {
             scanned_at: 1000,
             scope: scope.to_string(),
             demo: false,
+            degraded: false,
+            notice: None,
         }
     }
 
@@ -1400,6 +1841,7 @@ mod tests {
             max_public_repo_bytes: 512,
             max_private_repo_rows: 2,
             max_private_repo_bytes: 512,
+            max_pat_sessions: 256,
         };
         let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
         let opts = ScanOptions {
@@ -1757,6 +2199,7 @@ mod tests {
             max_public_repo_bytes: 1_000_000,
             max_private_repo_rows: 2,
             max_private_repo_bytes: 1_000_000,
+            max_pat_sessions: 256,
         };
         let upgraded = CacheStore::open_with_limits(db_str, 86_400, strict).unwrap();
 
@@ -1845,5 +2288,232 @@ mod tests {
 
         let (p, r) = store.purge_expired_cache(200).unwrap();
         assert_eq!((p, r), (1, 1));
+    }
+
+    #[test]
+    fn pat_sessions_are_deduplicated_and_bounded_independently_of_oauth() {
+        let limits = CacheLimits {
+            max_pat_sessions: 2,
+            ..CacheLimits::default()
+        };
+        let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
+        let now = 1_000;
+
+        // OAuth session must never be touched or evicted by PAT writes.
+        store
+            .save_session(
+                &StoredSession {
+                    session_id: "oauth_alice".to_string(),
+                    login: "alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: true,
+                    access_token: "gho_oauth".to_string(),
+                    expires_at: now + 3600,
+                },
+                now,
+            )
+            .unwrap();
+
+        // 1. Concurrent / multi-browser PAT sessions for the same login stay independently valid
+        //    (never deleting each other) up to the cap, and reaching max_pat_sessions = 2 returns
+        //    503 instead of terminating another session while keeping OAuth untouched.
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_alice_1".to_string(),
+                    login: "Alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_one".to_string(),
+                    expires_at: now + 300,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_alice_2".to_string(),
+                    login: "alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_two".to_string(),
+                    expires_at: now + 300,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.save_pat_session(
+                &StoredSession {
+                    session_id: "pat_bob".to_string(),
+                    login: "bob".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_bob".to_string(),
+                    expires_at: now + 400,
+                },
+                now,
+            ),
+            Err(AppError::ServiceUnavailable(_))
+        ));
+
+        assert!(store.get_session("pat_alice_1", now).unwrap().is_some());
+        assert!(store.get_session("pat_alice_2", now).unwrap().is_some());
+        assert!(store.get_session("pat_bob", now).unwrap().is_none());
+        assert!(store.get_session("oauth_alice", now).unwrap().is_some());
+
+        // Legacy `sessions` table holds strictly the 1 OAuth row (zero PAT rows visible on rollback).
+        let legacy_sessions_count: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_sessions_count, 1);
+
+        // Purging expired PAT sessions frees slots cleanly.
+        assert_eq!(store.purge_expired_sessions(now + 350).unwrap(), 2);
+
+        // 2. Startup clears all `pat_sessions` (so rollback + redeploy can never resurrect a
+        //    PAT cookie whose Logout ran on the legacy binary) and removes any legacy dev
+        //    `session_kind='pat'` rows from `sessions`, while preserving persistent OAuth rows!
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_db = tmp.path().join("legacy_pat_kind.db");
+        let legacy_path = legacy_db.to_str().unwrap();
+        {
+            let raw = Connection::open(legacy_path).unwrap();
+            let future = Utc::now().timestamp() + 3600;
+            raw.execute_batch(
+                "CREATE TABLE sessions (
+                   session_id TEXT PRIMARY KEY,
+                   login TEXT NOT NULL,
+                   avatar_url TEXT NOT NULL,
+                   has_private_scope INTEGER NOT NULL,
+                   access_token TEXT NOT NULL,
+                   expires_at INTEGER NOT NULL,
+                   session_kind TEXT NOT NULL DEFAULT 'oauth'
+                 );
+                 CREATE TABLE pat_sessions (
+                   session_id TEXT PRIMARY KEY,
+                   login TEXT NOT NULL,
+                   avatar_url TEXT NOT NULL,
+                   access_token TEXT NOT NULL,
+                   expires_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('oauth_keep', 'alice', '', 0, 'gho_1', ?1, 'oauth')",
+                params![future],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('legacy_pat_drop', 'bob', '', 0, 'ghp_1', ?1, 'pat')",
+                params![future],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO pat_sessions VALUES ('pre_restart_pat', 'carol', '', 'ghp_2', ?1)",
+                params![future],
+            )
+            .unwrap();
+        }
+        let cleaned = CacheStore::open(legacy_path, 3600).unwrap();
+        let check_now = Utc::now().timestamp();
+        assert!(
+            cleaned
+                .get_session("oauth_keep", check_now)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cleaned
+                .get_session("legacy_pat_drop", check_now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cleaned
+                .get_session("pre_restart_pat", check_now)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn preserves_degraded_publication_order_after_eviction_without_blocking_full_upgrade() {
+        let limits = CacheLimits {
+            max_public_profile_rows: 1,
+            ..CacheLimits::default()
+        };
+        let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
+        let opts = ScanOptions::canonical_badge();
+        let now = 1_000;
+
+        // 1. Start overlapping scans A (gen 1) and B (gen 2) for the same profile.
+        let lease_a = store.begin_scan("alice", &CacheScope::Public, opts);
+        let lease_b = store.begin_scan("alice", &CacheScope::Public, opts);
+        assert!(lease_b.generation() > lease_a.generation());
+
+        let mut deg_b = sample_result("alice", "public");
+        deg_b.degraded = true;
+        deg_b.scanned_at = 2_000;
+
+        let mut deg_a = sample_result("alice", "public");
+        deg_a.degraded = true;
+        deg_a.scanned_at = 1_000;
+
+        let mut deg_c = sample_result("carol", "public");
+        deg_c.degraded = true;
+        deg_c.scanned_at = 3_000;
+
+        // 2. Publish B's degraded snapshot.
+        assert!(
+            store
+                .set_profile_with_lease(&lease_b, &deg_b, now + 1)
+                .unwrap()
+        );
+
+        // 3. Publish another user's degraded snapshot, evicting B from the 1-row degraded pool.
+        let lease_c = store.begin_scan("carol", &CacheScope::Public, opts);
+        assert!(
+            store
+                .set_profile_with_lease(&lease_c, &deg_c, now + 2)
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_profile("alice", &CacheScope::Public, opts, now + 2)
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Older degraded scan A MUST still be rejected despite B's eviction.
+        assert!(
+            !store
+                .set_profile_with_lease(&lease_a, &deg_a, now + 3)
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_profile("alice", &CacheScope::Public, opts, now + 3)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Older full scan A MUST STILL be allowed to publish and upgrade degraded state!
+        let mut full_a = sample_result("alice", "public");
+        full_a.degraded = false;
+        assert!(
+            store
+                .set_profile_with_lease(&lease_a, &full_a, now + 4)
+                .unwrap()
+        );
+        let published = store
+            .get_profile("alice", &CacheScope::Public, opts, now + 4)
+            .unwrap()
+            .unwrap();
+        assert!(!published.degraded);
     }
 }

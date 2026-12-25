@@ -1,4 +1,11 @@
 import { gsap } from 'gsap';
+import { refreshRateLimit } from './auth-ui';
+import {
+  clearProfileErrorListeners,
+  createDegradedModeBanner,
+  renderProfileErrorCard,
+  type ProfileErrorOptions,
+} from './profile-status';
 import {
   PURE_LANGUAGES,
   buildProfileUrl,
@@ -37,6 +44,8 @@ export interface ProfileScanResult {
   scannedAt: number;
   scope: string;
   demo: boolean;
+  degraded?: boolean;
+  notice?: string;
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
@@ -96,14 +105,6 @@ export function initProfilePage(): void {
       ? (currentUrl.searchParams.get('username') ?? '').trim()
       : pathSegment;
 
-  if (!USERNAME_RE.test(username)) {
-    showError('Invalid username', 'GitHub usernames must be 1-39 alphanumeric characters or hyphens.');
-    return;
-  }
-
-  document.title = `${username} | StackScan Tech Profile`;
-  if (loaderHeading) loaderHeading.textContent = `Scanning @${username}`;
-
   const queryParams = new URLSearchParams();
   const includePrivate = currentUrl.searchParams.get('private') === 'true';
   const includeForks = currentUrl.searchParams.get('forks') === 'true';
@@ -119,6 +120,14 @@ export function initProfilePage(): void {
   if (includeArchived) queryParams.set('archived', 'true');
   if (limit !== 30) queryParams.set('limit', String(limit));
 
+  if (!USERNAME_RE.test(username)) {
+    showError('Invalid username', 'GitHub usernames must be 1-39 alphanumeric characters or hyphens.');
+    return;
+  }
+
+  document.title = `${username} | StackScan Tech Profile`;
+  if (loaderHeading) loaderHeading.textContent = `Scanning @${username}`;
+
   function addLog(text: string, type: 'info' | 'danger' = 'info'): void {
     if (!statusLogs) return;
     const line = el('div', `log-line ${type}`, `[${new Date().toLocaleTimeString()}] ${text}`);
@@ -126,32 +135,19 @@ export function initProfilePage(): void {
     statusLogs.scrollTop = statusLogs.scrollHeight;
   }
 
-  function showError(title: string, message: string, authStatus?: number): void {
-    if (!errorCard || !errorTitle || !errorDesc || !errorActions) return;
-    errorCard.style.display = 'flex';
-    errorTitle.textContent = title;
-    errorDesc.textContent = message;
-    errorActions.textContent = '';
-
-    if (authStatus === 401 || authStatus === 403) {
-      const returnPath = buildProfileUrl(username, queryParams);
-      const loginLink = el('a', 'btn btn-primary', 'Login with Private Scope');
-      loginLink.href = `/api/auth/login?private=true&return_to=${encodeURIComponent(returnPath)}`;
-      errorActions.appendChild(loginLink);
-
-      const publicParams = new URLSearchParams(queryParams);
-      publicParams.delete('private');
-      const publicLink = el('a', 'btn btn-secondary', 'Scan Public Only');
-      publicLink.href = buildProfileUrl(username, publicParams);
-      errorActions.appendChild(publicLink);
-    } else {
-      const homeLink = el('a', 'btn btn-secondary', 'Go back');
-      homeLink.href = '/';
-      errorActions.appendChild(homeLink);
-    }
+  function showError(title: string, message: string, options?: ProfileErrorOptions): void {
+    renderProfileErrorCard(
+      { loaderView, loaderHeading, errorCard, errorTitle, errorDesc, errorActions },
+      username,
+      queryParams,
+      title,
+      message,
+      options
+    );
   }
 
   function renderDashboard(data: ProfileScanResult): void {
+    clearProfileErrorListeners();
     loaderView!.style.display = 'none';
     dashboardView!.style.display = 'block';
     dashboardView!.textContent = '';
@@ -222,6 +218,12 @@ export function initProfilePage(): void {
     const mdSummary = [
       `### GitHub StackScan: ${data.profile.name || data.profile.login}`,
       `**Repos Scanned:** ${repoCountText}`,
+      ...(data.degraded
+        ? [
+            '',
+            '> Note: Generated in fast metadata mode (repository primary languages and topics only due to GitHub API rate-limit protection).',
+          ]
+        : []),
       '',
       '#### Top Technologies',
       ...sortedTechs
@@ -268,21 +270,51 @@ export function initProfilePage(): void {
     header.appendChild(actions);
     root.appendChild(header);
 
+    // 1b. Rate-Limit Degraded Mode Banner
+    if (data.degraded) {
+      root.appendChild(createDegradedModeBanner(username, queryParams, data.notice));
+    }
+
     // 2. Bento Grid
     const bento = el('div', 'bento-grid');
     const totalLangBytes = Object.values(data.languages).reduce((sum, v) => sum + v, 0);
     const sortedLangs = Object.entries(data.languages).sort((a, b) => b[1] - a[1]);
-    const topLang = sortedLangs[0]?.[0] ?? 'None';
-    const topLangBytes = sortedLangs[0]?.[1] ?? 0;
-    const topLangPct =
-      totalLangBytes > 0 ? ((topLangBytes / totalLangBytes) * 100).toFixed(1) : '0';
+    const hasIncompleteByteCoverage =
+      Boolean(data.degraded) &&
+      data.repos.some((r) => Object.keys(r.languages).length === 0 && Boolean(r.language));
 
     const langCard = el('div', 'bento-card bento-wide glass');
     langCard.appendChild(el('span', 'bento-label', 'Top language'));
     const langGroup = el('div', 'bento-value-group');
-    langGroup.appendChild(el('span', 'bento-main-value', topLang));
-    if (topLangBytes > 0) {
-      langGroup.appendChild(el('span', 'bento-sub-value', `${topLangPct}% of code volume`));
+
+    if (sortedLangs.length > 0 && !hasIncompleteByteCoverage) {
+      const topLang = sortedLangs[0][0];
+      const topLangBytes = sortedLangs[0][1];
+      const topLangPct =
+        totalLangBytes > 0 ? ((topLangBytes / totalLangBytes) * 100).toFixed(1) : '0';
+      langGroup.appendChild(el('span', 'bento-main-value', topLang));
+      if (topLangBytes > 0) {
+        langGroup.appendChild(el('span', 'bento-sub-value', `${topLangPct}% of code volume`));
+      }
+    } else {
+      const primaryCounts = new Map<string, number>();
+      for (const r of data.repos) {
+        if (r.language) {
+          primaryCounts.set(r.language, (primaryCounts.get(r.language) ?? 0) + 1);
+        }
+      }
+      const sortedPrimary = Array.from(primaryCounts.entries()).sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+      );
+      const topPrimary = sortedPrimary[0]?.[0] ?? sortedLangs[0]?.[0] ?? 'None';
+      const topPrimaryCount = sortedPrimary[0]?.[1] ?? 0;
+      langGroup.appendChild(el('span', 'bento-main-value', topPrimary));
+      if (topPrimaryCount > 0) {
+        const subText = data.degraded
+          ? `${topPrimaryCount} of ${data.repos.length} repos (byte volume unmeasured in fast mode)`
+          : `${topPrimaryCount} of ${data.repos.length} repos (byte measurements unavailable)`;
+        langGroup.appendChild(el('span', 'bento-sub-value', subText));
+      }
     }
     langCard.appendChild(langGroup);
     bento.appendChild(langCard);
@@ -349,7 +381,7 @@ export function initProfilePage(): void {
       auth:
         | {
             authenticated: boolean;
-            user: { login: string } | null;
+            user: { login: string; can_invalidate_public_cache?: boolean } | null;
           }
         | undefined
     ): void => {
@@ -358,6 +390,7 @@ export function initProfilePage(): void {
         data.demo ||
         !auth?.authenticated ||
         !auth.user ||
+        auth.user.can_invalidate_public_cache !== true ||
         auth.user.login.toLowerCase() !== data.profile.login.toLowerCase()
       ) {
         return;
@@ -741,6 +774,7 @@ export function initProfilePage(): void {
 
     es.addEventListener('done', (ev) => {
       es.close();
+      void refreshRateLimit();
       try {
         const result = JSON.parse((ev as MessageEvent<string>).data) as ProfileScanResult;
         addLog('Scan complete. Rendering dashboard...');
@@ -752,18 +786,21 @@ export function initProfilePage(): void {
 
     es.addEventListener('error', (ev) => {
       es.close();
-      let msg = 'Scan failed or GitHub API rate limit was reached.';
+      void refreshRateLimit();
+      let msg = 'Scan failed. The connection to the scan stream was closed.';
+      let isRateLimited = false;
       try {
         const raw = (ev as MessageEvent<string>).data;
         if (raw) {
-          const parsed = JSON.parse(raw) as { message?: string };
+          const parsed = JSON.parse(raw) as { message?: string; code?: string };
           if (parsed.message) msg = parsed.message;
+          if (parsed.code === 'rate_limited') isRateLimited = true;
         }
       } catch {
         // Connection dropped
       }
       addLog(`Error: ${msg}`, 'danger');
-      showError('Scan failed', msg);
+      showError('Scan failed', msg, { isRateLimited });
     });
   }
 
@@ -780,13 +817,32 @@ export function initProfilePage(): void {
         showError(
           'Private Repository Access Locked',
           errBody.error ?? 'Authenticate as the profile owner with private repo scope to view private repositories.',
-          res.status
+          { authStatus: res.status }
         );
         return;
       }
 
       if (res.status === 400 || res.status === 429) {
-        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          code?: string;
+          retry_after?: number;
+        };
+        if (res.status === 429) {
+          const retryHeader = res.headers.get('retry-after');
+          const parsedHeader = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
+          const retryAfterSecs = Number.isFinite(parsedHeader)
+            ? parsedHeader
+            : typeof errBody.retry_after === 'number'
+              ? errBody.retry_after
+              : undefined;
+          showError(
+            'Too Many Requests',
+            errBody.error ?? 'Local request rate limit exceeded.',
+            { isLocalRateLimited: true, retryAfterSecs }
+          );
+          return;
+        }
         showError('Request Blocked', errBody.error ?? 'Unable to scan this profile right now.');
         return;
       }

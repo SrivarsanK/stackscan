@@ -42,6 +42,19 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 				</a>
 
 				<div class="nav-actions">
+					<button
+						type="button"
+						id="nav-rate-limit"
+						class="rate-limit-pill"
+						style="display: none;"
+						aria-label="GitHub API rate limit status"
+					>
+						<span class="rl-dot" data-level="healthy"></span>
+						<span class="rl-text">API</span>
+					</button>
+
+					<a href="/demo" class="nav-demo-link">Demo</a>
+
 					<div class="theme-selector-wrapper">
 						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="palette-icon"><path d="M12 22C17.5228 22 22 17.5228 22 12C22 6.47715 17.5228 2 12 2C6.47715 2 2 6.47715 2 12C2 14.7255 3.09032 17.1962 4.85857 19C5.35624 19.5 5.00287 20.3424 4.31682 20.21C3.21042 19.9965 2 20.5 2 22C2 23 3 22 5 22H12Z"></path><circle cx="7.5" cy="10.5" r="1.5"></circle><circle cx="11.5" cy="7.5" r="1.5"></circle><circle cx="16.5" cy="9.5" r="1.5"></circle><circle cx="15.5" cy="14.5" r="1.5"></circle></svg>
 						<select id="theme-selector" class="theme-select" aria-label="Theme Selector">
@@ -61,7 +74,12 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 					</div>
 
 					<div id="nav-auth-slot" class="nav-auth-slot">
-						<a href="/demo" class="nav-btn btn-secondary-small">Live Demo</a>
+						<button type="button" id="nav-login-btn" class="nav-btn btn-primary-small">
+							<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+								<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"></path>
+							</svg>
+							<span>Sign in with GitHub</span>
+						</button>
 					</div>
 				</div>
 			</div>
@@ -71,22 +89,112 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 			<slot />
 		</div>
 
-		<script>
-			interface AuthMeResponse {
-				authenticated: boolean;
-				oauth_enabled: boolean;
-				user: {
-					login: string;
-					avatar_url: string;
-					has_private_scope: boolean;
-				} | null;
-			}
+		<div id="token-drawer-backdrop" class="token-drawer-backdrop" aria-hidden="true"></div>
+		<aside
+			id="token-drawer"
+			class="token-drawer"
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="token-drawer-title"
+			aria-hidden="true"
+			inert
+		>
+			<div class="token-drawer-header">
+				<div>
+					<span class="token-drawer-eyebrow">5,000 REQ/HR GITHUB ACCESS</span>
+					<h3 id="token-drawer-title">Connect GitHub Token</h3>
+				</div>
+				<button
+					type="button"
+					id="token-drawer-close"
+					class="token-drawer-close"
+					aria-label="Close token drawer"
+				>
+					<i class="ti ti-x"></i>
+				</button>
+			</div>
 
-			declare global {
-				interface Window {
-					__stackscanAuth?: AuthMeResponse;
-				}
-			}
+			<div class="token-drawer-body">
+				<div id="token-drawer-reason" class="token-drawer-reason" style="display: none;"></div>
+
+				<div id="token-drawer-oauth-alt" class="token-drawer-oauth-alt" style="display: none;">
+					<span>Prefer 1-click GitHub OAuth instead?</span>
+					<a id="token-drawer-oauth-link" href="/api/auth/login" class="nav-btn btn-primary-small">
+						Continue with GitHub OAuth
+					</a>
+				</div>
+
+				<p class="token-drawer-intro">
+					Anonymous scans share a 60 req/hr IP pool. Connect your own read-only GitHub Personal Access Token to unlock <strong>5,000 req/hr</strong> for deep manifest scanning across every repository.
+				</p>
+
+				<div class="token-steps">
+					<div class="token-step">
+						<span class="token-step-num">01</span>
+						<div class="token-step-content">
+							<strong>Create a zero-scope classic read-only token (<code>ghp_...</code>)</strong>
+							<p>Leave every scope checkbox unchecked. Classic tokens expose authoritative <code>X-OAuth-Scopes</code> headers so StackScan can verify zero write or private permissions server-side before creating a session.</p>
+							<div class="token-step-links">
+								<a
+									href="https://github.com/settings/tokens/new?description=StackScan+Read-Only"
+									target="_blank"
+									rel="noopener noreferrer"
+									class="token-ext-link"
+								>
+									Create Classic Token (0 scopes)
+									<i class="ti ti-external-link"></i>
+								</a>
+							</div>
+						</div>
+					</div>
+
+					<div class="token-step">
+						<span class="token-step-num">02</span>
+						<div class="token-step-content">
+							<strong>Paste your token to sign in</strong>
+							<form id="token-drawer-form" class="token-drawer-form">
+								<label for="token-drawer-input" class="sr-only">GitHub Personal Access Token</label>
+								<div class="token-input-group">
+									<input
+										type="password"
+										id="token-drawer-input"
+										class="token-input"
+										placeholder="ghp_..."
+										autocomplete="off"
+										spellcheck="false"
+										required
+									/>
+									<button type="button" id="token-drawer-toggle-vis" class="token-vis-btn">
+										Show
+									</button>
+								</div>
+
+								<div id="token-drawer-error" class="token-drawer-error" role="alert" style="display: none;"></div>
+
+								<button type="submit" id="token-drawer-submit" class="btn btn-primary token-submit-btn">
+									Connect &amp; Unlock 5,000 req/hr
+								</button>
+							</form>
+						</div>
+					</div>
+				</div>
+
+				<div class="token-security-card">
+					<div class="token-security-title">
+						<i class="ti ti-shield-lock"></i>
+						<span>Hardened Session Security</span>
+					</div>
+					<ul class="token-security-list">
+						<li>Validated server-side via GitHub <code>GET /user</code> with authoritative <code>X-OAuth-Scopes</code> read-only enforcement.</li>
+						<li>Stored only in server-side SQLite sessions behind an HMAC-signed <code>HttpOnly</code> cookie.</li>
+						<li>Never written to <code>localStorage</code> or echoed in responses. Logout deletes the stored StackScan session; revoke the token in GitHub Settings to invalidate it at GitHub.</li>
+					</ul>
+				</div>
+			</div>
+		</aside>
+
+		<script>
+			import { initNavbarAuth } from '../scripts/auth-ui';
 
 			const selector = document.getElementById('theme-selector') as HTMLSelectElement | null;
 			if (selector) {
@@ -98,86 +206,7 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 				});
 			}
 
-			async function hydrateNavbarAuth(): Promise<void> {
-				const slot = document.getElementById('nav-auth-slot');
-				if (!slot) return;
-
-				try {
-					const res = await fetch('/api/auth/me', {
-						credentials: 'same-origin',
-						cache: 'no-store',
-					});
-					if (!res.ok) return;
-					const data = (await res.json()) as AuthMeResponse;
-					window.__stackscanAuth = data;
-					window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: data }));
-
-					slot.textContent = '';
-
-					if (data.authenticated && data.user) {
-						const wrap = document.createElement('div');
-						wrap.className = 'nav-user';
-
-						if (data.user.avatar_url.startsWith('https://')) {
-							const img = document.createElement('img');
-							img.src = data.user.avatar_url;
-							img.alt = data.user.login;
-							img.className = 'nav-avatar';
-							wrap.appendChild(img);
-						}
-
-						const name = document.createElement('span');
-						name.className = 'nav-username';
-						name.textContent = `@${data.user.login}`;
-						wrap.appendChild(name);
-
-						const logoutBtn = document.createElement('button');
-						logoutBtn.type = 'button';
-						logoutBtn.className = 'nav-btn btn-secondary-small';
-						logoutBtn.textContent = 'Logout';
-						logoutBtn.addEventListener('click', async () => {
-							logoutBtn.disabled = true;
-							logoutBtn.textContent = 'Signing out...';
-							try {
-								const logoutRes = await fetch('/api/auth/logout', {
-									method: 'POST',
-									credentials: 'same-origin',
-								});
-								if (!logoutRes.ok) {
-									logoutBtn.disabled = false;
-									logoutBtn.textContent = 'Retry Logout';
-									return;
-								}
-								window.__stackscanAuth = undefined;
-								window.location.href = '/';
-							} catch {
-								logoutBtn.disabled = false;
-								logoutBtn.textContent = 'Retry Logout';
-							}
-						});
-						wrap.appendChild(logoutBtn);
-						slot.appendChild(wrap);
-					} else if (data.oauth_enabled) {
-						const returnTo = `${window.location.pathname}${window.location.search}`;
-						const loginLink = document.createElement('a');
-						loginLink.href = `/api/auth/login?return_to=${encodeURIComponent(returnTo)}`;
-						loginLink.className = 'nav-btn btn-primary-small';
-						loginLink.id = 'nav-login-btn';
-						loginLink.textContent = 'Login with GitHub';
-						slot.appendChild(loginLink);
-					} else {
-						const demoLink = document.createElement('a');
-						demoLink.href = '/demo';
-						demoLink.className = 'nav-btn btn-secondary-small';
-						demoLink.textContent = 'Live Demo';
-						slot.appendChild(demoLink);
-					}
-				} catch {
-					// Keep default demo link when offline
-				}
-			}
-
-			void hydrateNavbarAuth();
+			initNavbarAuth();
 		</script>
 	</body>
 </html>
@@ -259,7 +288,68 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 	.nav-actions {
 		display: flex;
 		align-items: center;
-		gap: 16px;
+		gap: 12px;
+	}
+
+	.nav-demo-link {
+		text-decoration: none;
+		color: var(--text-secondary);
+		font-size: 0.82rem;
+		font-weight: 600;
+		padding: 4px 8px;
+		border-radius: 6px;
+		transition: color 0.2s, background-color 0.2s;
+	}
+
+	.nav-demo-link:hover {
+		color: #ffffff;
+		background: rgba(255, 255, 255, 0.06);
+	}
+
+	.rate-limit-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		padding: 5px 10px;
+		border-radius: 9999px;
+		background: rgba(255, 255, 255, 0.03);
+		border: 1px solid rgba(255, 255, 255, 0.1);
+		color: var(--text-secondary);
+		font-family: var(--font-mono);
+		font-size: 0.74rem;
+		cursor: pointer;
+		transition: border-color 0.2s, background-color 0.2s;
+	}
+
+	.rate-limit-pill:hover {
+		border-color: rgba(255, 255, 255, 0.28);
+		background: rgba(255, 255, 255, 0.07);
+	}
+
+	.rate-limit-pill[data-level="low"] {
+		border-color: rgba(245, 158, 11, 0.45);
+		color: #fcd34d;
+	}
+
+	.rate-limit-pill[data-level="exhausted"] {
+		border-color: rgba(244, 63, 94, 0.55);
+		color: #fda4af;
+	}
+
+	.rl-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: #10b981;
+		flex-shrink: 0;
+	}
+
+	.rl-dot[data-level="low"] {
+		background: #f59e0b;
+	}
+
+	.rl-dot[data-level="exhausted"] {
+		background: #f43f5e;
 	}
 
 	.theme-selector-wrapper {
@@ -302,6 +392,7 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 	.nav-auth-slot {
 		display: flex;
 		align-items: center;
+		gap: 8px;
 	}
 
 	:global(.nav-user) {
@@ -322,6 +413,11 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 		font-weight: 600;
 		color: var(--text-secondary);
 		font-family: var(--font-mono);
+		text-decoration: none;
+	}
+
+	:global(.nav-username:hover) {
+		color: #ffffff;
 	}
 
 	:global(.nav-btn) {
@@ -363,12 +459,340 @@ const { title = 'StackScan | GitHub Profile Tech Stack Scanner' } = Astro.props;
 		position: relative;
 	}
 
-	@media (max-width: 600px) {
+	/* Token Drawer */
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		border: 0;
+	}
+
+	.token-drawer-backdrop {
+		position: fixed;
+		inset: 0;
+		z-index: 900;
+		background: rgba(0, 0, 0, 0.72);
+		backdrop-filter: blur(6px);
+		-webkit-backdrop-filter: blur(6px);
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.25s ease;
+	}
+
+	.token-drawer-backdrop.open {
+		opacity: 1;
+		pointer-events: auto;
+	}
+
+	.token-drawer {
+		position: fixed;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		width: min(460px, 100vw);
+		z-index: 950;
+		background: rgba(7, 7, 10, 0.96);
+		border-left: 1px solid var(--panel-border);
+		backdrop-filter: blur(22px);
+		-webkit-backdrop-filter: blur(22px);
+		transform: translateX(100%);
+		transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+		display: flex;
+		flex-direction: column;
+		overflow-y: auto;
+	}
+
+	.token-drawer.open {
+		transform: translateX(0);
+	}
+
+	.token-drawer-header {
+		display: flex;
+		justify-content: space-between;
+		align-items: flex-start;
+		padding: 24px 24px 18px;
+		border-bottom: 1px solid var(--panel-border);
+		gap: 16px;
+	}
+
+	.token-drawer-eyebrow {
+		display: block;
+		font-family: var(--font-mono);
+		font-size: 0.7rem;
+		letter-spacing: 0.1em;
+		color: var(--color-accent);
+		margin-bottom: 6px;
+	}
+
+	.token-drawer-header h3 {
+		font-size: 1.25rem;
+	}
+
+	.token-drawer-close {
+		background: rgba(255, 255, 255, 0.04);
+		border: 1px solid var(--panel-border);
+		color: var(--text-secondary);
+		width: 34px;
+		height: 34px;
+		border-radius: 8px;
+		cursor: pointer;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		font-size: 1.1rem;
+		transition: border-color 0.2s, color 0.2s;
+	}
+
+	.token-drawer-close:hover {
+		border-color: #ffffff;
+		color: #ffffff;
+	}
+
+	.token-drawer-body {
+		padding: 22px 24px 32px;
+		display: flex;
+		flex-direction: column;
+		gap: 18px;
+	}
+
+	.token-drawer-reason {
+		padding: 12px 14px;
+		border-radius: 6px;
+		background: rgba(245, 158, 11, 0.1);
+		border: 1px solid rgba(245, 158, 11, 0.35);
+		color: #fde68a;
+		font-size: 0.84rem;
+		line-height: 1.45;
+	}
+
+	.token-drawer-oauth-alt {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		padding: 12px 14px;
+		border-radius: 6px;
+		background: rgba(255, 255, 255, 0.03);
+		border: 1px solid var(--panel-border);
+		font-size: 0.82rem;
+		color: var(--text-secondary);
+	}
+
+	.token-drawer-intro {
+		font-size: 0.88rem;
+		color: var(--text-secondary);
+		line-height: 1.55;
+	}
+
+	.token-steps {
+		display: flex;
+		flex-direction: column;
+		gap: 18px;
+	}
+
+	.token-step {
+		display: flex;
+		gap: 12px;
+		align-items: flex-start;
+	}
+
+	.token-step-num {
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		font-weight: 700;
+		color: var(--color-accent);
+		background: rgba(255, 255, 255, 0.04);
+		border: 1px solid var(--panel-border);
+		padding: 4px 7px;
+		border-radius: 4px;
+		flex-shrink: 0;
+		margin-top: 2px;
+	}
+
+	.token-step-content {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		flex: 1;
+	}
+
+	.token-step-content strong {
+		font-size: 0.9rem;
+		color: #ffffff;
+	}
+
+	.token-step-content p {
+		font-size: 0.82rem;
+		color: rgba(240, 240, 250, 0.76);
+		line-height: 1.45;
+	}
+
+	.token-step-links {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 2px;
+	}
+
+	.token-ext-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 0.78rem;
+		font-weight: 600;
+		color: #ffffff;
+		text-decoration: none;
+		padding: 6px 11px;
+		border-radius: 6px;
+		border: 1px solid var(--color-accent);
+		background: rgba(255, 255, 255, 0.04);
+		transition: background-color 0.2s;
+	}
+
+	.token-ext-link.secondary {
+		border-color: var(--panel-border);
+		color: var(--text-secondary);
+	}
+
+	.token-ext-link:hover {
+		background: rgba(255, 255, 255, 0.1);
+		color: #ffffff;
+	}
+
+	.token-drawer-form {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		margin-top: 2px;
+	}
+
+	.token-input-group {
+		display: flex;
+		align-items: center;
+		border: 1px solid var(--panel-border);
+		border-radius: 6px;
+		background: rgba(0, 0, 0, 0.55);
+		padding: 4px 8px 4px 12px;
+		transition: border-color 0.2s;
+	}
+
+	.token-input-group:focus-within {
+		border-color: var(--color-accent);
+	}
+
+	.token-input {
+		flex: 1;
+		background: transparent;
+		border: none;
+		color: #ffffff;
+		font-family: var(--font-mono);
+		font-size: 0.84rem;
+		padding: 8px 4px 8px 0;
+		min-width: 0;
+	}
+
+	.token-vis-btn {
+		background: transparent;
+		border: 1px solid rgba(255, 255, 255, 0.12);
+		color: var(--text-secondary);
+		font-size: 0.72rem;
+		font-family: var(--font-mono);
+		padding: 4px 8px;
+		border-radius: 4px;
+		cursor: pointer;
+	}
+
+	.token-vis-btn:hover {
+		border-color: #ffffff;
+		color: #ffffff;
+	}
+
+	.token-drawer-error {
+		padding: 10px 12px;
+		border-radius: 6px;
+		background: rgba(239, 68, 68, 0.12);
+		border: 1px solid rgba(239, 68, 68, 0.4);
+		color: #fca5a5;
+		font-size: 0.82rem;
+		line-height: 1.45;
+	}
+
+	.token-submit-btn {
+		justify-content: center;
+		width: 100%;
+	}
+
+	.token-submit-btn:disabled {
+		opacity: 0.6;
+		cursor: not-allowed;
+	}
+
+	.token-security-card {
+		padding: 14px 16px;
+		border-radius: 6px;
+		background: rgba(255, 255, 255, 0.02);
+		border: 1px solid var(--panel-border);
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.token-security-title {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		font-size: 0.78rem;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: #10b981;
+	}
+
+	.token-security-list {
+		padding-left: 16px;
+		font-size: 0.78rem;
+		color: rgba(240, 240, 250, 0.72);
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		line-height: 1.45;
+	}
+
+	.token-security-list code {
+		font-family: var(--font-mono);
+		color: #ffffff;
+		font-size: 0.74rem;
+	}
+
+	.rate-limit-pill:focus-visible,
+	.nav-demo-link:focus-visible,
+	:global(.nav-btn:focus-visible),
+	:global(.btn:focus-visible),
+	.token-drawer-close:focus-visible,
+	.token-ext-link:focus-visible,
+	.token-vis-btn:focus-visible,
+	.token-submit-btn:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 2px;
+	}
+
+	@media (max-width: 720px) {
 		.navbar {
-			padding: 10px 16px;
+			padding: 10px 14px;
 		}
 
-		:global(.nav-username) {
+		.nav-demo-link,
+		.theme-selector-wrapper {
+			display: none;
+		}
+
+		:global(.nav-username),
+		:global(.nav-token-alt) {
 			display: none;
 		}
 	}

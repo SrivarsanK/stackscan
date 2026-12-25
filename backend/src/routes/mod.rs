@@ -25,6 +25,7 @@ use crate::error::AppError;
 use crate::github::GitHubClient;
 use crate::models::StoredSession;
 use crate::rate_limit::IpRateLimiter;
+use crate::scanner::QuotaCoordinator;
 use crate::session::{SESSION_COOKIE_NAME, extract_cookie, verify_session_token};
 use crate::validation::validate_username;
 
@@ -34,6 +35,9 @@ pub struct AppState {
     pub github: Arc<dyn GitHubClient>,
     pub api_limiter: Arc<IpRateLimiter>,
     pub scan_limiter: Arc<IpRateLimiter>,
+    pub quota_limiter: Arc<IpRateLimiter>,
+    pub auth_limiter: Arc<IpRateLimiter>,
+    pub quota_coordinator: Arc<QuotaCoordinator>,
 }
 
 impl AppState {
@@ -51,16 +55,35 @@ impl AppState {
             config.scan_rate_limit_per_min,
             Duration::from_secs(60),
         ));
+        let quota_limiter = Arc::new(IpRateLimiter::new(
+            config.rate_limit_per_min,
+            Duration::from_secs(60),
+        ));
+        let auth_limiter = Arc::new(IpRateLimiter::new(
+            config.scan_rate_limit_per_min,
+            Duration::from_secs(60),
+        ));
+        let quota_coordinator = Arc::new(QuotaCoordinator::default());
         Arc::new(Self {
             config,
             cache,
             github,
             api_limiter,
             scan_limiter,
+            quota_limiter,
+            auth_limiter,
+            quota_coordinator,
         })
     }
 
     pub fn resolve_session(&self, headers: &HeaderMap) -> Result<Option<StoredSession>, AppError> {
+        Ok(self.resolve_session_with_kind(headers)?.map(|(s, _)| s))
+    }
+
+    pub fn resolve_session_with_kind(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<(StoredSession, bool)>, AppError> {
         let Some(raw_cookie) = extract_cookie(headers, SESSION_COOKIE_NAME) else {
             return Ok(None);
         };
@@ -70,7 +93,7 @@ impl AppState {
         else {
             return Ok(None);
         };
-        self.cache.get_session(&session_id, now_secs)
+        self.cache.get_session_with_kind(&session_id, now_secs)
     }
 
     /// Canonical private/public scope authorization shared by `/api/profile` and `/api/scan`.
@@ -168,7 +191,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/login", get(auth::login))
         .route("/api/auth/callback", get(auth::callback))
+        .route("/api/auth/token", post(auth::connect_token))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/rate-limit", get(scan::rate_limit_status))
         .route("/api/scan", get(scan::scan_sse))
         .route("/api/profile/{username}", get(scan::get_profile))
         .route(

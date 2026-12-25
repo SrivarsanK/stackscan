@@ -171,8 +171,8 @@ impl AppConfig {
         {
             return proto
                 .split(',')
-                .next()
-                .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"));
+                .next_back()
+                .is_some_and(|last| last.trim().eq_ignore_ascii_case("https"));
         }
         false
     }
@@ -330,5 +330,17 @@ EMPTY_KEY=
         cfg.trusted_proxies = vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))];
         assert!(cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
         assert!(!cfg.is_trusted_proxy_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        // cookie_secure_for must read the trusted-proxy-appended LAST X-Forwarded-Proto entry
+        cfg.cookie_secure = None;
+        cfg.public_base_url = "http://internal.example.com".to_string();
+        let trusted_peer = Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        let mut h_https = HeaderMap::new();
+        h_https.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        assert!(cfg.cookie_secure_for(&h_https, trusted_peer));
+
+        let mut h_spoofed = HeaderMap::new();
+        h_spoofed.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        assert!(!cfg.cookie_secure_for(&h_spoofed, trusted_peer));
     }
 }

@@ -25,6 +25,8 @@ pub struct GitHubRepoSummary {
     pub stargazers_count: u64,
     pub html_url: String,
     pub language: Option<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +53,17 @@ pub struct ProfileScanResult {
     pub scanned_at: i64,
     pub scope: String,
     pub demo: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubRateLimit {
+    pub limit: u32,
+    pub remaining: u32,
+    pub reset: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,15 +112,24 @@ pub struct PublicSessionUser {
     pub login: String,
     pub avatar_url: String,
     pub has_private_scope: bool,
+    pub can_invalidate_public_cache: bool,
+}
+
+impl PublicSessionUser {
+    #[must_use]
+    pub fn from_session(s: &StoredSession, is_pat_session: bool) -> Self {
+        Self {
+            login: s.login.clone(),
+            avatar_url: s.avatar_url.clone(),
+            has_private_scope: s.has_private_scope && !is_pat_session,
+            can_invalidate_public_cache: !is_pat_session,
+        }
+    }
 }
 
 impl From<&StoredSession> for PublicSessionUser {
     fn from(s: &StoredSession) -> Self {
-        Self {
-            login: s.login.clone(),
-            avatar_url: s.avatar_url.clone(),
-            has_private_scope: s.has_private_scope,
-        }
+        Self::from_session(s, false)
     }
 }
 
@@ -134,7 +156,11 @@ pub enum ScanSseEvent {
     #[serde(rename = "done")]
     Done(Box<ProfileScanResult>),
     #[serde(rename = "error")]
-    Error { message: String },
+    Error {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
 }
 
 impl ScanSseEvent {
@@ -175,9 +201,18 @@ impl ScanSseEvent {
                 "technologies": technologies,
             })),
             Self::Done(result) => serde_json::to_string(result),
-            Self::Error { message } => serde_json::to_string(&serde_json::json!({
-                "message": message,
-            })),
+            Self::Error { message, code } => {
+                if let Some(code) = code {
+                    serde_json::to_string(&serde_json::json!({
+                        "message": message,
+                        "code": code,
+                    }))
+                } else {
+                    serde_json::to_string(&serde_json::json!({
+                        "message": message,
+                    }))
+                }
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const SESSION_COOKIE_NAME: &str = "stackscan_session";
 pub const OAUTH_STATE_COOKIE_NAME: &str = "stackscan_oauth_state";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+pub const PAT_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 pub const OAUTH_STATE_TTL_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

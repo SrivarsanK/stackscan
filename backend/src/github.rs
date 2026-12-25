@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 
 use crate::error::AppError;
-use crate::models::{GitHubProfile, GitHubRepoSummary, ScanOptions};
+use crate::models::{GitHubProfile, GitHubRateLimit, GitHubRepoSummary, ScanOptions};
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const USER_AGENT: &str = "StackScan-Rust/1.0";
+const ANON_RATE_LIMIT_CACHE_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct OAuthTokenExchange {
@@ -22,6 +25,29 @@ pub struct OAuthUserInfo {
     pub login: String,
     pub avatar_url: String,
     pub has_private_scope: bool,
+    /// `Some(scopes)` when GitHub returned an authoritative `X-OAuth-Scopes` header;
+    /// `None` when scope metadata was absent (e.g. fine-grained PATs).
+    pub scopes: Option<Vec<String>>,
+}
+
+impl OAuthUserInfo {
+    /// Returns true unless GitHub supplied authoritative `X-OAuth-Scopes` metadata
+    /// confirming zero private/write scopes. Fail-closed when header is absent.
+    #[must_use]
+    pub fn has_disallowed_pat_scopes(&self) -> bool {
+        if self.has_private_scope {
+            return true;
+        }
+        let Some(scopes) = &self.scopes else {
+            return true;
+        };
+        scopes.iter().any(|s| !is_readonly_pat_scope(s))
+    }
+}
+
+#[must_use]
+pub fn is_readonly_pat_scope(scope: &str) -> bool {
+    matches!(scope.trim().to_ascii_lowercase().as_str(), "" | "read:user")
 }
 
 #[async_trait]
@@ -72,6 +98,8 @@ pub trait GitHubClient: Send + Sync {
     ) -> Result<OAuthTokenExchange, AppError>;
 
     async fn get_authenticated_user(&self, access_token: &str) -> Result<OAuthUserInfo, AppError>;
+
+    async fn get_rate_limit(&self, token: Option<&str>) -> Result<GitHubRateLimit, AppError>;
 }
 
 pub struct ReqwestGitHubClient {
@@ -79,6 +107,46 @@ pub struct ReqwestGitHubClient {
     api_base: String,
     oauth_base: String,
     fallback_pat: Option<String>,
+    anon_rate_limit: Mutex<Option<(Instant, GitHubRateLimit)>>,
+}
+
+#[must_use]
+pub fn is_loopback_url_host(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Returns true only when `api_base` uses HTTPS or loopback plain HTTP (for local test mocks),
+/// preventing bearer tokens from ever traversing a non-loopback cleartext HTTP upstream hop.
+#[must_use]
+pub fn is_secure_github_api_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return true;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return is_loopback_url_host(trimmed);
+    }
+    false
 }
 
 impl ReqwestGitHubClient {
@@ -100,6 +168,7 @@ impl ReqwestGitHubClient {
             api_base: api_base.trim_end_matches('/').to_string(),
             oauth_base: oauth_base.trim_end_matches('/').to_string(),
             fallback_pat,
+            anon_rate_limit: Mutex::new(None),
         })
     }
 
@@ -107,7 +176,66 @@ impl ReqwestGitHubClient {
         token.or(self.fallback_pat.as_deref())
     }
 
-    fn api_get(&self, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+    fn store_anon_rate_limit(&self, sample: GitHubRateLimit) -> GitHubRateLimit {
+        let mut slot = self
+            .anon_rate_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Within a known reset window, GitHub core remaining never increases; keep the lower
+        // sample without refreshing its timestamp so late responses never overstate quota.
+        if let Some((_, prev)) = *slot
+            && sample.reset > 0
+            && prev.reset == sample.reset
+            && prev.remaining < sample.remaining
+        {
+            return prev;
+        }
+        *slot = Some((Instant::now(), sample));
+        sample
+    }
+
+    fn record_rate_limit(&self, user_token: Option<&str>, headers: &header::HeaderMap) {
+        // Only cache the shared anonymous / server-PAT quota; never mix per-user session quotas.
+        if user_token.is_some() {
+            return;
+        }
+        if let Some(rl) = parse_rate_limit_headers(headers) {
+            let _ = self.store_anon_rate_limit(rl);
+        }
+    }
+
+    fn cached_anon_rate_limit(&self) -> Option<GitHubRateLimit> {
+        let now_instant = Instant::now();
+        let now_unix = Utc::now().timestamp();
+        let slot = self
+            .anon_rate_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (captured_at, rl) = (*slot)?;
+        if now_instant.duration_since(captured_at) < ANON_RATE_LIMIT_CACHE_TTL
+            && (rl.reset <= 0 || rl.reset > now_unix)
+        {
+            Some(rl)
+        } else {
+            None
+        }
+    }
+
+    fn ensure_secure_bearer_transport(&self) -> Result<(), AppError> {
+        if !is_secure_github_api_base(&self.api_base) {
+            return Err(AppError::ServiceUnavailable(
+                "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn api_get(
+        &self,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, AppError> {
         let url = format!("{}{}", self.api_base, path);
         let mut req = self
             .http
@@ -115,9 +243,10 @@ impl ReqwestGitHubClient {
             .header(header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = self.effective_token(token) {
+            self.ensure_secure_bearer_transport()?;
             req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        req
+        Ok(req)
     }
 }
 
@@ -147,18 +276,101 @@ struct AuthenticatedUserRaw {
     avatar_url: String,
 }
 
-fn map_github_status(status: StatusCode, context: &str) -> AppError {
+#[derive(Debug, Deserialize)]
+struct RateLimitRaw {
+    resources: RateLimitResourcesRaw,
+}
+
+#[derive(Debug, Deserialize)]
+struct RateLimitResourcesRaw {
+    core: GitHubRateLimit,
+}
+
+#[must_use]
+pub fn parse_rate_limit_headers(headers: &header::HeaderMap) -> Option<GitHubRateLimit> {
+    let limit = headers
+        .get("x-ratelimit-limit")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    Some(GitHubRateLimit {
+        limit,
+        remaining,
+        reset,
+    })
+}
+
+fn body_indicates_rate_limit(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("secondary rate")
+        || lower.contains("abuse detection")
+}
+
+fn extract_rate_limit_reset(headers: &header::HeaderMap) -> Option<i64> {
+    headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&r| r > 0)
+}
+
+fn map_github_status(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    body: &str,
+    context: &str,
+) -> AppError {
     match status {
         StatusCode::NOT_FOUND => AppError::NotFound(format!("{context} not found on GitHub.")),
-        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited(
-            "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
-                .to_string(),
+        StatusCode::TOO_MANY_REQUESTS => AppError::rate_limited(
+            "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits.",
+            extract_rate_limit_reset(headers),
         ),
+        StatusCode::FORBIDDEN => {
+            let is_rate_limit = headers
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.trim() == "0")
+                || headers.contains_key(header::RETRY_AFTER)
+                || body_indicates_rate_limit(body);
+            if is_rate_limit {
+                AppError::rate_limited(
+                    "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits.",
+                    extract_rate_limit_reset(headers),
+                )
+            } else {
+                AppError::Forbidden(format!(
+                    "GitHub API denied access (403) while fetching {context}."
+                ))
+            }
+        }
         StatusCode::UNAUTHORIZED => {
             AppError::Unauthorized("GitHub authentication token is invalid or expired.".to_string())
         }
-        other => AppError::Upstream(format!("GitHub API error ({other}) while fetching {context}.")),
+        other => AppError::Upstream(format!(
+            "GitHub API error ({other}) while fetching {context}."
+        )),
     }
+}
+
+async fn map_github_error_response(resp: reqwest::Response, context: &str) -> AppError {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = if status == StatusCode::FORBIDDEN {
+        resp.text().await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    map_github_status(status, &headers, &body, context)
 }
 
 #[async_trait]
@@ -170,16 +382,14 @@ impl GitHubClient for ReqwestGitHubClient {
     ) -> Result<GitHubProfile, AppError> {
         let encoded = urlencoding::encode(username);
         let resp = self
-            .api_get(&format!("/users/{encoded}"), token)
+            .api_get(&format!("/users/{encoded}"), token)?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("GitHub profile request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                &format!("user @{username}"),
-            ));
+            return Err(map_github_error_response(resp, &format!("user @{username}")).await);
         }
 
         resp.json::<GitHubProfile>()
@@ -207,16 +417,16 @@ impl GitHubClient for ReqwestGitHubClient {
             };
 
             let resp = self
-                .api_get(&path, token)
+                .api_get(&path, token)?
                 .send()
                 .await
                 .map_err(|e| AppError::Upstream(format!("GitHub repos request failed: {e}")))?;
+            self.record_rate_limit(token, resp.headers());
 
             if !resp.status().is_success() {
-                return Err(map_github_status(
-                    resp.status(),
-                    &format!("repos for @{username}"),
-                ));
+                return Err(
+                    map_github_error_response(resp, &format!("repos for @{username}")).await,
+                );
             }
 
             let batch = resp
@@ -264,19 +474,19 @@ impl GitHubClient for ReqwestGitHubClient {
         let owner_enc = urlencoding::encode(owner);
         let repo_enc = urlencoding::encode(repo);
         let resp = self
-            .api_get(&format!("/repos/{owner_enc}/{repo_enc}/languages"), token)
+            .api_get(&format!("/repos/{owner_enc}/{repo_enc}/languages"), token)?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("languages request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::NO_CONTENT {
             return Ok(BTreeMap::new());
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                &format!("{owner}/{repo} languages"),
-            ));
+            return Err(
+                map_github_error_response(resp, &format!("{owner}/{repo} languages")).await,
+            );
         }
 
         resp.json::<BTreeMap<String, u64>>()
@@ -298,10 +508,11 @@ impl GitHubClient for ReqwestGitHubClient {
             .api_get(
                 &format!("/repos/{owner_enc}/{repo_enc}/git/trees/{ref_enc}?recursive=1"),
                 token,
-            )
+            )?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("git tree request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if matches!(
             resp.status(),
@@ -310,10 +521,7 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(Vec::new());
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                &format!("{owner}/{repo} tree"),
-            ));
+            return Err(map_github_error_response(resp, &format!("{owner}/{repo} tree")).await);
         }
 
         let tree = resp
@@ -355,6 +563,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .header(header::ACCEPT, "application/vnd.github.raw+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = self.effective_token(token) {
+            self.ensure_secure_bearer_transport()?;
             req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
         }
 
@@ -362,6 +571,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("manifest fetch failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if matches!(
             resp.status(),
@@ -370,10 +580,7 @@ impl GitHubClient for ReqwestGitHubClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(map_github_status(
-                resp.status(),
-                &format!("{owner}/{repo}:{path}"),
-            ));
+            return Err(map_github_error_response(resp, &format!("{owner}/{repo}:{path}")).await);
         }
 
         if let Some(len) = resp.content_length()
@@ -452,6 +659,7 @@ impl GitHubClient for ReqwestGitHubClient {
     }
 
     async fn get_authenticated_user(&self, access_token: &str) -> Result<OAuthUserInfo, AppError> {
+        self.ensure_secure_bearer_transport()?;
         let resp = self
             .http
             .get(format!("{}/user", self.api_base))
@@ -465,18 +673,22 @@ impl GitHubClient for ReqwestGitHubClient {
             })?;
 
         if !resp.status().is_success() {
-            return Err(map_github_status(resp.status(), "authenticated user"));
+            return Err(map_github_error_response(resp, "authenticated user").await);
         }
 
-        let scopes_header = resp
+        let scopes: Option<Vec<String>> = resp
             .headers()
             .get("x-oauth-scopes")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let has_private_scope = scopes_header
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .any(|s| s == "repo");
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        let has_private_scope = scopes
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|s| s == "repo"));
 
         let user = resp
             .json::<AuthenticatedUserRaw>()
@@ -487,7 +699,38 @@ impl GitHubClient for ReqwestGitHubClient {
             login: user.login,
             avatar_url: user.avatar_url,
             has_private_scope,
+            scopes,
         })
+    }
+
+    async fn get_rate_limit(&self, token: Option<&str>) -> Result<GitHubRateLimit, AppError> {
+        if token.is_none()
+            && let Some(cached) = self.cached_anon_rate_limit()
+        {
+            return Ok(cached);
+        }
+
+        let resp = self
+            .api_get("/rate_limit", token)?
+            .send()
+            .await
+            .map_err(|e| AppError::Upstream(format!("GitHub rate limit request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(map_github_error_response(resp, "rate limit").await);
+        }
+
+        let raw = resp
+            .json::<RateLimitRaw>()
+            .await
+            .map_err(|e| AppError::Upstream(format!("failed to decode GitHub rate limit: {e}")))?;
+        let core = raw.resources.core;
+
+        if token.is_none() {
+            return Ok(self.store_anon_rate_limit(core));
+        }
+
+        Ok(core)
     }
 }
 
@@ -591,5 +834,172 @@ mod tests {
         assert!(capped.iter().any(|p| p == "package.json"));
         assert!(capped.iter().any(|p| p == "Cargo.toml"));
         assert!(capped.iter().any(|p| p == ".github/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn parses_rate_limit_headers_and_checks_readonly_pat_scopes() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "4988".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1766647200".parse().unwrap());
+
+        let parsed = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(parsed.limit, 5000);
+        assert_eq!(parsed.remaining, 4988);
+        assert_eq!(parsed.reset, 1_766_647_200);
+
+        let readonly = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["read:user".to_string()]),
+        };
+        assert!(!readonly.has_disallowed_pat_scopes());
+
+        let zero_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec![]),
+        };
+        assert!(!zero_scope.has_disallowed_pat_scopes());
+
+        let missing_header = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: None,
+        };
+        assert!(missing_header.has_disallowed_pat_scopes());
+
+        let write_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["public_repo".to_string()]),
+        };
+        assert!(write_scope.has_disallowed_pat_scopes());
+
+        let follow_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["user:follow".to_string()]),
+        };
+        assert!(follow_scope.has_disallowed_pat_scopes());
+
+        let extra_org_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["read:org".to_string()]),
+        };
+        assert!(extra_org_scope.has_disallowed_pat_scopes());
+
+        let extra_email_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["user:email".to_string()]),
+        };
+        assert!(extra_email_scope.has_disallowed_pat_scopes());
+
+        // Distinguish rate-limit 403 (primary, Retry-After, and secondary body message) from permission 403
+        let mut rl_headers = header::HeaderMap::new();
+        rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        rl_headers.insert("x-ratelimit-reset", "1800000000".parse().unwrap());
+        assert!(matches!(
+            map_github_status(StatusCode::FORBIDDEN, &rl_headers, "", "repo"),
+            AppError::RateLimited {
+                reset: Some(1_800_000_000),
+                ..
+            }
+        ));
+
+        let mut retry_headers = header::HeaderMap::new();
+        retry_headers.insert(header::RETRY_AFTER, "60".parse().unwrap());
+        assert!(matches!(
+            map_github_status(StatusCode::FORBIDDEN, &retry_headers, "", "repo"),
+            AppError::RateLimited { reset: None, .. }
+        ));
+
+        let mut perm_headers = header::HeaderMap::new();
+        perm_headers.insert("x-ratelimit-remaining", "4950".parse().unwrap());
+        assert!(matches!(
+            map_github_status(
+                StatusCode::FORBIDDEN,
+                &perm_headers,
+                r#"{"message":"You have exceeded a secondary rate limit."}"#,
+                "repo"
+            ),
+            AppError::RateLimited { reset: None, .. }
+        ));
+        assert!(matches!(
+            map_github_status(
+                StatusCode::FORBIDDEN,
+                &perm_headers,
+                r#"{"message":"Resource not accessible by integration"}"#,
+                "repo"
+            ),
+            AppError::Forbidden(_)
+        ));
+
+        // Same-window higher remaining sample never overwrites a lower sample
+        let client = ReqwestGitHubClient::new(
+            "https://api.github.com".to_string(),
+            "https://github.com".to_string(),
+            None,
+        )
+        .unwrap();
+        let future_reset = Utc::now().timestamp() + 3600;
+        client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 15,
+            reset: future_reset,
+        });
+        let kept = client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 20,
+            reset: future_reset,
+        });
+        assert_eq!(kept.remaining, 15);
+        assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 15);
+        // Newer reset window updates cleanly
+        client.store_anon_rate_limit(GitHubRateLimit {
+            limit: 60,
+            remaining: 60,
+            reset: future_reset + 3600,
+        });
+        assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 60);
+    }
+
+    #[tokio::test]
+    async fn refuses_sending_bearer_tokens_to_non_loopback_http_api_base() {
+        let insecure = ReqwestGitHubClient::new(
+            "http://api.insecure.example".to_string(),
+            "https://github.com".to_string(),
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            insecure.get_authenticated_user("ghp_saved_token").await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            insecure.get_rate_limit(Some("ghp_saved_token")).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            insecure
+                .get_user_profile("octocat", Some("ghp_saved_token"))
+                .await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(is_secure_github_api_base("https://api.github.com"));
+        assert!(is_secure_github_api_base("http://127.0.0.1:9999"));
+        assert!(is_secure_github_api_base("http://localhost:9999"));
+        assert!(!is_secure_github_api_base("http://localhost@evil.example"));
+        assert!(!is_secure_github_api_base("http://api.insecure.example"));
     }
 }

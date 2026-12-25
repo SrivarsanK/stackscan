@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::cache::CacheScope;
 use crate::detector::demo_profile_result;
 use crate::error::AppError;
+use crate::github::is_secure_github_api_base;
 use crate::models::{ScanOptions, ScanSseEvent};
 use crate::routes::AppState;
 use crate::scanner::ScanContext;
@@ -121,12 +122,19 @@ pub async fn invalidate_profile(
     validate_same_origin_post(&headers, &state.config.public_base_url)?;
     let username = validate_username(&raw_username)?;
 
-    let Some(session) = state.resolve_session(&headers)? else {
+    let Some((session, is_pat_session)) = state.resolve_session_with_kind(&headers)? else {
         return Err(AppError::Unauthorized(
             "Authentication with a valid signed session is required to withdraw public cache snapshots."
                 .to_string(),
         ));
     };
+
+    if is_pat_session {
+        return Err(AppError::Forbidden(
+            "Public cache withdrawal requires signing in with GitHub OAuth rather than a read-only quota token."
+                .to_string(),
+        ));
+    }
 
     if !session.login.eq_ignore_ascii_case(username) {
         return Err(AppError::Forbidden(
@@ -141,6 +149,56 @@ pub async fn invalidate_profile(
         "username": username,
         "deleted_profiles": counts.deleted_profiles,
         "deleted_repos": counts.deleted_repos,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
+}
+
+/// Reports live GitHub core API rate-limit status for the caller's effective public scan identity.
+pub async fn rate_limit_status(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
+    if let Err(retry_after) = state.quota_limiter.check(ip) {
+        return Ok(rate_limited_response(retry_after));
+    }
+
+    let session = state.resolve_session(&headers)?;
+    let session_public_token = session
+        .as_ref()
+        .filter(|s| !s.has_private_scope)
+        .map(|s| s.access_token.as_str());
+
+    if (session_public_token.is_some() || state.config.github_pat.is_some())
+        && !is_secure_github_api_base(&state.config.github_api_base)
+    {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
+
+    let source = if session_public_token.is_some() {
+        "user_session"
+    } else if state.config.github_pat.is_some() {
+        "server_pat"
+    } else {
+        "anonymous"
+    };
+
+    let rl = state.github.get_rate_limit(session_public_token).await?;
+    let mut resp = Json(json!({
+        "limit": rl.limit,
+        "remaining": rl.remaining,
+        "reset": rl.reset,
+        "authenticated": session.is_some(),
+        "source": source,
     }))
     .into_response();
     resp.headers_mut().insert(
@@ -176,10 +234,19 @@ pub async fn scan_sse(
     // Enforce authorization synchronously before opening SSE stream.
     let (scope, token) =
         state.authorize_scan_scope(&username, options.include_private, &headers)?;
+    if (token.is_some() || state.config.github_pat.is_some())
+        && !is_secure_github_api_base(&state.config.github_api_base)
+    {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
 
     let (tx, rx) = mpsc::channel::<ScanSseEvent>(64);
     let cache = Arc::clone(&state.cache);
     let github = Arc::clone(&state.github);
+    let quota_coordinator = Arc::clone(&state.quota_coordinator);
     let max_concurrency = state.config.max_concurrency;
     let refresh = query.refresh;
 
@@ -200,15 +267,19 @@ pub async fn scan_sse(
         let ctx = ScanContext {
             github,
             cache,
+            quota_coordinator,
             max_concurrency,
         };
         if let Err(err) = ctx
             .run_profile_scan(&username, options, scope, token, refresh, tx.clone())
             .await
         {
+            let code =
+                matches!(err, AppError::RateLimited { .. }).then(|| "rate_limited".to_string());
             let _ = tx
                 .send(ScanSseEvent::Error {
                     message: err.public_message(),
+                    code,
                 })
                 .await;
         }
@@ -236,10 +307,15 @@ fn sse_event_from_scan(ev: ScanSseEvent) -> Result<Event, Infallible> {
 }
 
 pub fn rate_limited_response(retry_after_secs: u64) -> Response {
-    let mut resp = AppError::RateLimited(format!(
-        "Rate limit exceeded. Retry after {retry_after_secs} seconds."
-    ))
-    .into_response();
+    let mut resp = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "error": format!("Rate limit exceeded. Retry after {retry_after_secs} seconds."),
+            "code": "local_rate_limited",
+            "retry_after": retry_after_secs,
+        })),
+    )
+        .into_response();
     if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
         resp.headers_mut().insert(header::RETRY_AFTER, val);
     }

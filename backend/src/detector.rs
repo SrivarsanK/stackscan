@@ -82,6 +82,126 @@ pub fn detect_technologies(
     techs.into_iter().collect()
 }
 
+/// Detects normalized technology slugs purely from GitHub repository metadata
+/// (primary language and topics) without making additional tree or manifest API calls.
+#[must_use]
+pub fn detect_technologies_from_metadata(language: Option<&str>, topics: &[String]) -> Vec<String> {
+    let mut techs = BTreeSet::new();
+    if let Some(lang) = language {
+        let mut lang_map = BTreeMap::new();
+        lang_map.insert(lang.to_string(), 1);
+        detect_from_languages(&lang_map, &mut techs);
+    }
+    detect_from_topics(topics, &mut techs);
+    techs.into_iter().collect()
+}
+
+/// Merges normalized technology slugs recognized from GitHub repository topics.
+fn detect_from_topics(topics: &[String], techs: &mut BTreeSet<String>) {
+    for raw in topics {
+        let normalized = raw.trim().to_ascii_lowercase();
+        let mapped = match normalized.as_str() {
+            "react" | "reactjs" | "react-js" => Some("react"),
+            "nextjs" | "next-js" | "next" => Some("nextjs"),
+            "astro" | "astrojs" => Some("astro"),
+            "vue" | "vuejs" | "vue-js" => Some("vue"),
+            "nuxt" | "nuxtjs" | "nuxt-js" => Some("nuxtjs"),
+            "svelte" | "sveltekit" => Some("svelte"),
+            "solidjs" | "solid-js" => Some("solidjs"),
+            "angular" | "angularjs" => Some("angular"),
+            "tailwindcss" | "tailwind-css" | "tailwind" => Some("tailwindcss"),
+            "vite" | "vitejs" => Some("vite"),
+            "webpack" => Some("webpack"),
+            "nodejs" | "node-js" | "node" => Some("nodejs"),
+            "express" | "expressjs" => Some("express"),
+            "fastify" => Some("fastify"),
+            "nestjs" => Some("nestjs"),
+            "hono" => Some("hono"),
+            "trpc" => Some("trpc"),
+            "graphql" => Some("graphql"),
+            "grpc" => Some("grpc"),
+            "axum" => Some("axum"),
+            "actix" | "actix-web" => Some("actix"),
+            "tokio" => Some("tokio"),
+            "rocket" => Some("rocket"),
+            "rust" | "rustlang" | "rust-lang" => Some("rust"),
+            "typescript" | "ts" => Some("typescript"),
+            "javascript" | "js" => Some("javascript"),
+            "python" | "python3" => Some("python"),
+            "fastapi" => Some("fastapi"),
+            "django" => Some("django"),
+            "flask" => Some("flask"),
+            "pytorch" | "torch" => Some("pytorch"),
+            "tensorflow" => Some("tensorflow"),
+            "scikit-learn" | "sklearn" => Some("scikit-learn"),
+            "langchain" => Some("langchain"),
+            "openai" => Some("openai"),
+            "anthropic" | "claude" => Some("anthropic"),
+            "go" | "golang" => Some("go"),
+            "gin" => Some("gin"),
+            "fiber" => Some("fiber"),
+            "java" => Some("java"),
+            "spring" | "spring-boot" => Some("spring"),
+            "kotlin" => Some("kotlin"),
+            "csharp" | "c-sharp" => Some("csharp"),
+            "dotnet" | "aspnet" => Some("dotnet"),
+            "cpp" | "c++" => Some("c++"),
+            "swift" => Some("swift"),
+            "dart" => Some("dart"),
+            "flutter" => Some("flutter"),
+            "ruby" => Some("ruby"),
+            "rails" | "ruby-on-rails" => Some("rails"),
+            "php" => Some("php"),
+            "laravel" => Some("laravel"),
+            "elixir" => Some("elixir"),
+            "phoenix" => Some("phoenix"),
+            "postgres" | "postgresql" => Some("postgresql"),
+            "mysql" => Some("mysql"),
+            "sqlite" | "sqlite3" => Some("sqlite"),
+            "mongodb" | "mongo" => Some("mongodb"),
+            "redis" => Some("redis"),
+            "prisma" => Some("prisma"),
+            "drizzle" | "drizzle-orm" => Some("drizzle"),
+            "supabase" => Some("supabase"),
+            "firebase" => Some("firebase"),
+            "convex" => Some("convex"),
+            "docker" | "dockerfile" => Some("docker"),
+            "kubernetes" | "k8s" => Some("kubernetes"),
+            "terraform" => Some("terraform"),
+            "github-actions" => Some("github-actions"),
+            "gitlab-ci" => Some("gitlab-ci"),
+            "aws" | "amazon-web-services" => Some("aws"),
+            "gcp" | "google-cloud" => Some("gcp"),
+            "cloudflare" | "cloudflare-workers" => Some("cloudflare"),
+            "vercel" => Some("vercel"),
+            "netlify" => Some("netlify"),
+            "flyio" | "fly-io" => Some("flyio"),
+            "render" => Some("render"),
+            "playwright" => Some("playwright"),
+            "vitest" => Some("vitest"),
+            "jest" => Some("jest"),
+            "cypress" => Some("cypress"),
+            "threejs" | "three-js" => Some("threejs"),
+            "gsap" => Some("gsap"),
+            "react-native" => Some("react-native"),
+            "expo" => Some("expo"),
+            "electron" => Some("electron"),
+            "tauri" => Some("tauri"),
+            "webassembly" | "wasm" => Some("webassembly"),
+            "nix" | "nixos" => Some("nix"),
+            "zig" => Some("zig"),
+            "solidity" => Some("solidity"),
+            "stripe" => Some("stripe"),
+            "clerk" => Some("clerk"),
+            "remotion" => Some("remotion"),
+            _ => None,
+        };
+        if let Some(slug) = mapped {
+            techs.insert(slug.to_string());
+        }
+    }
+}
+
 fn detect_from_languages(languages: &BTreeMap<String, u64>, techs: &mut BTreeSet<String>) {
     for lang in languages.keys() {
         let mapped = match lang.to_ascii_lowercase().as_str() {
@@ -631,6 +751,8 @@ pub fn demo_profile_result(now_ms: i64) -> ProfileScanResult {
         scanned_at: now_ms,
         scope: "public".to_string(),
         demo: true,
+        degraded: false,
+        notice: None,
     }
 }
 
@@ -704,5 +826,30 @@ mod tests {
         for expected in ["python", "fastapi", "pydantic", "pytest", "go", "gin"] {
             assert!(detected.iter().any(|t| t == expected));
         }
+    }
+
+    #[test]
+    fn detects_technologies_from_repo_language_and_topics_metadata() {
+        let topics = vec![
+            "Next-JS".to_string(),
+            "tailwindcss".to_string(),
+            "docker".to_string(),
+            "postgresql".to_string(),
+            "unknown-topic-xyz".to_string(),
+        ];
+        let detected = detect_technologies_from_metadata(Some("TypeScript"), &topics);
+        for expected in [
+            "typescript",
+            "nextjs",
+            "tailwindcss",
+            "docker",
+            "postgresql",
+        ] {
+            assert!(
+                detected.iter().any(|t| t == expected),
+                "expected {expected} in {detected:?}"
+            );
+        }
+        assert!(!detected.iter().any(|t| t == "unknown-topic-xyz"));
     }
 }

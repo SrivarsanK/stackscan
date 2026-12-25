@@ -19,8 +19,8 @@ pub enum AppError {
     #[error("{0}")]
     NotFound(String),
 
-    #[error("{0}")]
-    RateLimited(String),
+    #[error("{message}")]
+    RateLimited { message: String, reset: Option<i64> },
 
     #[error("{0}")]
     ServiceUnavailable(String),
@@ -34,13 +34,21 @@ pub enum AppError {
 
 impl AppError {
     #[must_use]
+    pub fn rate_limited(message: impl Into<String>, reset: Option<i64>) -> Self {
+        Self::RateLimited {
+            message: message.into(),
+            reset: reset.filter(|&r| r > 0),
+        }
+    }
+
+    #[must_use]
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

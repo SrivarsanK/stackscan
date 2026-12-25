@@ -37,21 +37,51 @@ pub struct InvalidationCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheLimits {
-    pub max_profile_rows: usize,
-    pub max_profile_bytes: u64,
-    pub max_repo_rows: usize,
-    pub max_repo_bytes: u64,
+    pub max_public_profile_rows: usize,
+    pub max_public_profile_bytes: u64,
+    pub max_private_profile_rows: usize,
+    pub max_private_profile_bytes: u64,
+    pub max_public_repo_rows: usize,
+    pub max_public_repo_bytes: u64,
+    pub max_private_repo_rows: usize,
+    pub max_private_repo_bytes: u64,
 }
 
 impl Default for CacheLimits {
     fn default() -> Self {
         Self {
-            // Hard 48 MiB total scan cache ceiling reserves >95% of a 1 GiB persistent disk
-            // for SQLite WAL and OAuth session login/logout writes.
-            max_profile_rows: 1_000,
-            max_profile_bytes: 32 * 1024 * 1024,
-            max_repo_rows: 10_000,
-            max_repo_bytes: 16 * 1024 * 1024,
+            // Hard 48 MiB total scan cache ceiling split into isolated public (36 MiB) and
+            // private (12 MiB) pools so anonymous public traffic can neither evict private owner
+            // snapshots nor exhaust persistent disk reserved for OAuth sessions.
+            max_public_profile_rows: 800,
+            max_public_profile_bytes: 24 * 1024 * 1024,
+            max_private_profile_rows: 200,
+            max_private_profile_bytes: 8 * 1024 * 1024,
+            max_public_repo_rows: 8_000,
+            max_public_repo_bytes: 12 * 1024 * 1024,
+            max_private_repo_rows: 2_000,
+            max_private_repo_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl CacheLimits {
+    fn profile_pool(&self, is_public: bool) -> (usize, u64) {
+        if is_public {
+            (self.max_public_profile_rows, self.max_public_profile_bytes)
+        } else {
+            (
+                self.max_private_profile_rows,
+                self.max_private_profile_bytes,
+            )
+        }
+    }
+
+    fn repo_pool(&self, is_public: bool) -> (usize, u64) {
+        if is_public {
+            (self.max_public_repo_rows, self.max_public_repo_bytes)
+        } else {
+            (self.max_private_repo_rows, self.max_private_repo_bytes)
         }
     }
 }
@@ -135,11 +165,28 @@ impl CacheStore {
         }
         .map_err(|e| AppError::Internal(format!("failed to open SQLite database: {e}")))?;
 
+        // Configure busy timeout first, then migrate pre-existing mode-0 databases once via VACUUM
+        // so PRAGMA incremental_vacuum actually reclaims pages while preserving all cache & session rows.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| AppError::Internal(format!("failed to set SQLite busy_timeout: {e}")))?;
+
+        let auto_vacuum_mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .map_err(|e| {
+                AppError::Internal(format!("failed to read SQLite auto_vacuum mode: {e}"))
+            })?;
+        if auto_vacuum_mode != 2 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .map_err(|e| {
+                    AppError::Internal(format!(
+                        "failed to migrate SQLite database to incremental auto_vacuum: {e}"
+                    ))
+                })?;
+        }
+
         conn.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
 
              CREATE TABLE IF NOT EXISTS profile_cache (
@@ -406,8 +453,10 @@ impl CacheStore {
     ) -> Result<bool, AppError> {
         let payload_json = serde_json::to_string(result)
             .map_err(|e| AppError::Internal(format!("failed to serialize profile: {e}")))?;
+        let is_public = lease.scope_key == "public";
+        let (max_pool_rows, max_pool_bytes) = self.limits.profile_pool(is_public);
         let new_bytes = payload_json.len() as u64;
-        if self.limits.max_profile_rows == 0 || new_bytes > self.limits.max_profile_bytes {
+        if max_pool_rows == 0 || new_bytes > max_pool_bytes {
             return Ok(false);
         }
 
@@ -447,11 +496,29 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
 
+        let pool_sql = if is_public {
+            "scope = 'public'"
+        } else {
+            "scope != 'public'"
+        };
+        let usage_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+             FROM profile_cache
+             WHERE {pool_sql}
+               AND NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)"
+        );
+        let victim_sql = format!(
+            "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+             FROM profile_cache
+             WHERE {pool_sql}
+               AND NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)
+             ORDER BY scanned_at ASC, generation ASC
+             LIMIT 1"
+        );
+
         let (mut count, mut bytes): (u64, u64) = tx
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
-                 FROM profile_cache
-                 WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)",
+                &usage_sql,
                 params![lease.username_lower, lease.scope_key, lease.options_key],
                 |r| {
                     Ok((
@@ -464,15 +531,11 @@ impl CacheStore {
                 AppError::Internal(format!("failed to inspect profile cache usage: {e}"))
             })?;
 
-        let max_rows = self.limits.max_profile_rows as u64;
-        while count >= max_rows || bytes.saturating_add(new_bytes) > self.limits.max_profile_bytes {
+        let max_rows = max_pool_rows as u64;
+        while count >= max_rows || bytes.saturating_add(new_bytes) > max_pool_bytes {
             let victim: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
-                     FROM profile_cache
-                     WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)
-                     ORDER BY scanned_at ASC, generation ASC
-                     LIMIT 1",
+                    &victim_sql,
                     params![lease.username_lower, lease.scope_key, lease.options_key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -582,8 +645,10 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to serialize repo languages: {e}")))?;
         let techs_json = serde_json::to_string(&scan.technologies)
             .map_err(|e| AppError::Internal(format!("failed to serialize repo techs: {e}")))?;
+        let is_public = lease.scope_key == "public";
+        let (max_pool_rows, max_pool_bytes) = self.limits.repo_pool(is_public);
         let new_bytes = (langs_json.len() + techs_json.len()) as u64;
-        if self.limits.max_repo_rows == 0 || new_bytes > self.limits.max_repo_bytes {
+        if max_pool_rows == 0 || new_bytes > max_pool_bytes {
             return Ok(false);
         }
 
@@ -617,11 +682,29 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to prune expired repos: {e}")))?;
 
+        let pool_sql = if is_public {
+            "visibility_scope = 'public'"
+        } else {
+            "visibility_scope != 'public'"
+        };
+        let usage_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))), 0)
+             FROM repo_cache
+             WHERE {pool_sql}
+               AND NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)"
+        );
+        let victim_sql = format!(
+            "SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
+             FROM repo_cache
+             WHERE {pool_sql}
+               AND NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)
+             ORDER BY scanned_at ASC
+             LIMIT 1"
+        );
+
         let (mut count, mut bytes): (u64, u64) = tx
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))), 0)
-                 FROM repo_cache
-                 WHERE NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)",
+                &usage_sql,
                 params![lease.username_lower, repo_key, lease.scope_key, cache_ref],
                 |r| {
                     Ok((
@@ -632,15 +715,11 @@ impl CacheStore {
             )
             .map_err(|e| AppError::Internal(format!("failed to inspect repo cache usage: {e}")))?;
 
-        let max_rows = self.limits.max_repo_rows as u64;
-        while count >= max_rows || bytes.saturating_add(new_bytes) > self.limits.max_repo_bytes {
+        let max_rows = max_pool_rows as u64;
+        while count >= max_rows || bytes.saturating_add(new_bytes) > max_pool_bytes {
             let victim: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
-                     FROM repo_cache
-                     WHERE NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)
-                     ORDER BY scanned_at ASC
-                     LIMIT 1",
+                    &victim_sql,
                     params![lease.username_lower, repo_key, lease.scope_key, cache_ref],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -1156,12 +1235,16 @@ mod tests {
     }
 
     #[test]
-    fn enforces_hard_cache_budget_so_cache_churn_cannot_starve_sessions() {
+    fn enforces_hard_cache_budget_with_isolated_public_and_private_pools() {
         let limits = CacheLimits {
-            max_profile_rows: 2,
-            max_profile_bytes: 2048,
-            max_repo_rows: 2,
-            max_repo_bytes: 512,
+            max_public_profile_rows: 2,
+            max_public_profile_bytes: 2048,
+            max_private_profile_rows: 2,
+            max_private_profile_bytes: 2048,
+            max_public_repo_rows: 2,
+            max_public_repo_bytes: 512,
+            max_private_repo_rows: 2,
+            max_private_repo_bytes: 512,
         };
         let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
         let opts = ScanOptions {
@@ -1170,8 +1253,38 @@ mod tests {
             include_archived: false,
             limit: 30,
         };
+        let priv_opts = ScanOptions {
+            include_private: true,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
 
-        // Insert 4 distinct profiles: budget caps profile_cache at 2 rows (evicting oldest u1, u2).
+        // Seed an authenticated owner's private snapshot FIRST (oldest timestamp t=50).
+        let priv_scope = CacheScope::PrivateOwner("owner".to_string());
+        let priv_lease = store.begin_scan("owner", &priv_scope, priv_opts);
+        assert!(
+            store
+                .set_profile_with_lease(&priv_lease, &sample_result("owner", "private"), 50)
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_repo_with_lease(
+                    &priv_lease,
+                    "secret-repo",
+                    "sha-priv",
+                    &CachedRepoScan {
+                        languages: BTreeMap::from([("Rust".to_string(), 100)]),
+                        technologies: vec!["axum".to_string()],
+                    },
+                    50,
+                )
+                .unwrap()
+        );
+
+        // Flood public pool with 4 profiles & repos: public pool caps at 2 (evicting u1, u2),
+        // while owner's older private profile & repo remain 100% untouched!
         for (idx, user) in ["u1", "u2", "u3", "u4"].iter().enumerate() {
             let lease = store.begin_scan(user, &CacheScope::Public, opts);
             assert!(
@@ -1199,6 +1312,21 @@ mod tests {
             );
         }
 
+        // Private owner's older entries MUST NOT be displaced by public cache churn.
+        assert!(
+            store
+                .get_profile("owner", &priv_scope, priv_opts, 110)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_repo("owner", "secret-repo", &priv_scope, "sha-priv", 110)
+                .unwrap()
+                .is_some()
+        );
+
+        // Public pool stays strictly capped at 2 rows.
         assert!(
             store
                 .get_profile("u1", &CacheScope::Public, opts, 110)
@@ -1224,20 +1352,7 @@ mod tests {
                 .is_some()
         );
 
-        assert!(
-            store
-                .get_repo("u1", "repo", &CacheScope::Public, "sha", 110)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .get_repo("u4", "repo", &CacheScope::Public, "sha", 110)
-                .unwrap()
-                .is_some()
-        );
-
-        // Single payload exceeding max_profile_bytes is rejected cleanly without evicting cache.
+        // Single payload exceeding max_public_profile_bytes is rejected cleanly without evicting cache.
         let mut huge = sample_result("huge", "public");
         huge.profile.bio = Some("x".repeat(3000));
         let huge_lease = store.begin_scan("huge", &CacheScope::Public, opts);
@@ -1266,6 +1381,83 @@ mod tests {
         assert!(store.get_session("budget_sess", 125).unwrap().is_some());
         store.delete_session("budget_sess").unwrap();
         assert!(store.get_session("budget_sess", 125).unwrap().is_none());
+    }
+
+    #[test]
+    fn migrates_legacy_mode_zero_db_to_incremental_auto_vacuum_preserving_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        let db_str = db_path.to_str().unwrap();
+
+        // Simulate a pre-existing database created with auto_vacuum = NONE (mode 0) and no generation column.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 CREATE TABLE profile_cache (
+                   username_lower TEXT NOT NULL,
+                   scope TEXT NOT NULL,
+                   options_key TEXT NOT NULL,
+                   payload_json TEXT NOT NULL,
+                   scanned_at INTEGER NOT NULL,
+                   PRIMARY KEY (username_lower, scope, options_key)
+                 );
+                 CREATE TABLE sessions (
+                   session_id TEXT PRIMARY KEY,
+                   login TEXT NOT NULL,
+                   avatar_url TEXT NOT NULL,
+                   has_private_scope INTEGER NOT NULL,
+                   access_token TEXT NOT NULL,
+                   expires_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let opts = ScanOptions {
+                include_private: false,
+                include_forks: false,
+                include_archived: false,
+                limit: 30,
+            };
+            let payload = serde_json::to_string(&sample_result("legacy", "public")).unwrap();
+            raw.execute(
+                "INSERT INTO profile_cache VALUES ('legacy', 'public', ?1, ?2, 1000)",
+                params![opts.options_key(), payload],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('s1', 'alice', '', 0, 'tok', 9999)",
+                [],
+            )
+            .unwrap();
+            let mode: i64 = raw
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, 0);
+        }
+
+        // Opening via CacheStore migrates auto_vacuum to mode 2 (INCREMENTAL) while preserving all rows.
+        let store = CacheStore::open(db_str, 3600).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            let mode: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, 2);
+        }
+
+        let opts = ScanOptions {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+        assert!(
+            store
+                .get_profile("legacy", &CacheScope::Public, opts, 1100)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.get_session("s1", 1100).unwrap().is_some());
     }
 
     #[test]

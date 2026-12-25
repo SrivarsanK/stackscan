@@ -75,9 +75,9 @@ impl GitHubClient for MockGitHub {
         _token: Option<&str>,
     ) -> Result<GitHubProfile, AppError> {
         if self.rate_limit_profile_fetch.load(Ordering::SeqCst) {
-            return Err(AppError::RateLimited(
-                "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
-                    .to_string(),
+            return Err(AppError::rate_limited(
+                "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits.",
+                None,
             ));
         }
         if self.unknown_user.load(Ordering::SeqCst) {
@@ -166,8 +166,9 @@ impl GitHubClient for MockGitHub {
             ));
         }
         if self.rate_limit_tree_fetch.load(Ordering::SeqCst) {
-            return Err(AppError::RateLimited(
-                "GitHub API rate limit reached.".to_string(),
+            return Err(AppError::rate_limited(
+                "GitHub API rate limit reached.",
+                None,
             ));
         }
         if self.fail_tree_fetch.load(Ordering::SeqCst) {
@@ -1780,6 +1781,22 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .await
         .unwrap();
     assert_eq!(priv_scan.status(), StatusCode::FORBIDDEN);
+
+    // Quota-only PAT sessions cannot authorize OAuth-only public cache withdrawal
+    let pat_invalidate = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pat_invalidate.status(), StatusCode::FORBIDDEN);
 
     // 4. Reject connecting a second token while an active session cookie is present
     //    (prevents unrevoked predecessor sessions and interrupted-response lockouts);

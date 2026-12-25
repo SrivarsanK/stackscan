@@ -259,6 +259,32 @@ struct PatFenceState {
     min_seq_by_login: HashMap<String, u64>,
 }
 
+impl PatFenceState {
+    fn advance_for_logins<'a, I>(&mut self, logins: I)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        if self.active_attempts == 0 {
+            return;
+        }
+        let mut iter = logins.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        for login in iter {
+            let entry = self
+                .min_seq_by_login
+                .entry(login.to_ascii_lowercase())
+                .or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+    }
+}
+
 /// RAII ordering lease acquired before outbound GitHub PAT validation.
 /// Ensures stale or cancelled earlier attempts cannot create a session after a newer login,
 /// logout, or expiry even when the newer session row has already been deleted.
@@ -416,6 +442,28 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
 
+        // Clean up any legacy PAT rows stored in OAuth `sessions` by an intermediate dev schema
+        // (`session_kind = 'pat'`) before `get_session` can read them, ensuring PAT credentials
+        // stay strictly isolated inside `pat_sessions` and subject to PAT pool limits.
+        let mut has_legacy_session_kind = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)").map_err(|e| {
+                AppError::Internal(format!("failed to inspect sessions schema: {e}"))
+            })?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| AppError::Internal(format!("failed to read sessions schema: {e}")))?;
+            for col in cols {
+                if col
+                    .map_err(|e| AppError::Internal(format!("schema column error: {e}")))?
+                    .eq_ignore_ascii_case("session_kind")
+                {
+                    has_legacy_session_kind = true;
+                    break;
+                }
+            }
+        }
+
         // Prune expired rows and rebalance all four cache pools (public/private profiles and repos)
         // against the configured limits on startup so upgraded volumes immediately respect the
         // combined ceiling and maximize free headroom before any legacy auto_vacuum rebuild.
@@ -425,6 +473,14 @@ impl CacheStore {
             let tx = conn.transaction().map_err(|e| {
                 AppError::Internal(format!("failed to begin startup rebalance tx: {e}"))
             })?;
+            if has_legacy_session_kind {
+                tx.execute("DELETE FROM sessions WHERE session_kind = 'pat'", [])
+                    .map_err(|e| {
+                        AppError::Internal(format!(
+                            "failed to remove legacy PAT rows from sessions: {e}"
+                        ))
+                    })?;
+            }
             tx.execute(
                 "DELETE FROM sessions WHERE expires_at <= ?1",
                 params![now_secs],
@@ -1177,12 +1233,14 @@ impl CacheStore {
         Ok((profiles + before_deg.saturating_sub(after_deg), repos))
     }
 
-    /// Removes all expired sessions independently of session lookup so tokens do not linger.
+    /// Removes all expired sessions independently of session lookup so tokens do not linger,
+    /// advancing the PAT ordering fence for any expired PAT logins while attempts are in flight.
     pub fn purge_expired_sessions(&self, now_secs: i64) -> Result<usize, AppError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired_pat_logins = collect_expired_pat_logins(&conn, now_secs)?;
         let removed_oauth = conn
             .execute(
                 "DELETE FROM sessions WHERE expires_at <= ?1",
@@ -1197,6 +1255,13 @@ impl CacheStore {
             .map_err(|e| {
                 AppError::Internal(format!("failed to purge expired PAT sessions: {e}"))
             })?;
+        if !expired_pat_logins.is_empty() {
+            let mut pat_fence = self
+                .pat_fence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pat_fence.advance_for_logins(expired_pat_logins.iter().map(String::as_str));
+        }
         Ok(removed_oauth + removed_pat)
     }
 
@@ -1287,6 +1352,10 @@ impl CacheStore {
         let tx = conn
             .transaction()
             .map_err(|e| AppError::Internal(format!("failed to begin PAT session tx: {e}")))?;
+        let expired_other_logins: Vec<String> = collect_expired_pat_logins(&tx, now_secs)?
+            .into_iter()
+            .filter(|l| l != &login_lower)
+            .collect();
         let expired_deleted = tx
             .execute(
                 "DELETE FROM pat_sessions WHERE expires_at <= ?1",
@@ -1312,6 +1381,10 @@ impl CacheStore {
                 tx.commit().map_err(|e| {
                     AppError::Internal(format!("failed to commit PAT cleanup tx: {e}"))
                 })?;
+                if !expired_other_logins.is_empty() {
+                    pat_fence.advance_for_logins(expired_other_logins.iter().map(String::as_str));
+                }
+                drop(pat_fence);
                 if expired_deleted > 0 {
                     let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
                 }
@@ -1343,6 +1416,9 @@ impl CacheStore {
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit PAT session tx: {e}")))?;
 
+        if !expired_other_logins.is_empty() {
+            pat_fence.advance_for_logins(expired_other_logins.iter().map(String::as_str));
+        }
         let entry = pat_fence.min_seq_by_login.entry(login_lower).or_insert(0);
         if lease.seq > *entry {
             *entry = lease.seq;
@@ -1360,6 +1436,18 @@ impl CacheStore {
         session_id: &str,
         now_secs: i64,
     ) -> Result<Option<StoredSession>, AppError> {
+        Ok(self
+            .get_session_with_kind(session_id, now_secs)?
+            .map(|(sess, _)| sess))
+    }
+
+    /// Returns `(session, is_pat_session)` so callers enforcing OAuth-only actions (such as
+    /// public cache withdrawal) can distinguish OAuth sessions from quota-only PAT sessions.
+    pub fn get_session_with_kind(
+        &self,
+        session_id: &str,
+        now_secs: i64,
+    ) -> Result<Option<(StoredSession, bool)>, AppError> {
         let conn = self
             .conn
             .lock()
@@ -1393,14 +1481,17 @@ impl CacheStore {
                 );
                 return Ok(None);
             }
-            return Ok(Some(StoredSession {
-                session_id,
-                login,
-                avatar_url,
-                has_private_scope: has_private_scope != 0,
-                access_token,
-                expires_at,
-            }));
+            return Ok(Some((
+                StoredSession {
+                    session_id,
+                    login,
+                    avatar_url,
+                    has_private_scope: has_private_scope != 0,
+                    access_token,
+                    expires_at,
+                },
+                false,
+            )));
         }
 
         let pat_row: Option<(String, String, String, String, i64)> = conn
@@ -1426,28 +1517,21 @@ impl CacheStore {
                 .pat_fence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pat_fence.active_attempts > 0 {
-                pat_fence.next_seq = pat_fence.next_seq.saturating_add(1);
-                let seq = pat_fence.next_seq;
-                let entry = pat_fence
-                    .min_seq_by_login
-                    .entry(login.to_ascii_lowercase())
-                    .or_insert(0);
-                if seq > *entry {
-                    *entry = seq;
-                }
-            }
+            pat_fence.advance_for_logins([login.as_str()]);
             return Ok(None);
         }
 
-        Ok(Some(StoredSession {
-            session_id,
-            login,
-            avatar_url,
-            has_private_scope: false,
-            access_token,
-            expires_at,
-        }))
+        Ok(Some((
+            StoredSession {
+                session_id,
+                login,
+                avatar_url,
+                has_private_scope: false,
+                access_token,
+                expires_at,
+            },
+            true,
+        )))
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<(), AppError> {
@@ -1479,20 +1563,26 @@ impl CacheStore {
                 .pat_fence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pat_fence.active_attempts > 0 {
-                pat_fence.next_seq = pat_fence.next_seq.saturating_add(1);
-                let seq = pat_fence.next_seq;
-                let entry = pat_fence
-                    .min_seq_by_login
-                    .entry(login.to_ascii_lowercase())
-                    .or_insert(0);
-                if seq > *entry {
-                    *entry = seq;
-                }
-            }
+            pat_fence.advance_for_logins([login.as_str()]);
         }
         Ok(())
     }
+}
+
+fn collect_expired_pat_logins(conn: &Connection, now_secs: i64) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT lower(login) FROM pat_sessions WHERE expires_at <= ?1")
+        .map_err(|e| AppError::Internal(format!("failed to query expired PAT logins: {e}")))?;
+    let rows = stmt
+        .query_map(params![now_secs], |r| r.get::<_, String>(0))
+        .map_err(|e| AppError::Internal(format!("failed to read expired PAT logins: {e}")))?;
+    let mut logins = Vec::new();
+    for row in rows {
+        logins.push(
+            row.map_err(|e| AppError::Internal(format!("expired PAT login decode error: {e}")))?,
+        );
+    }
+    Ok(logins)
 }
 
 fn rebalance_profile_pool(
@@ -2498,6 +2588,73 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(legacy_sessions_count, 1);
+
+        // 3. Bulk purge_expired_sessions fences an in-flight attempt started before expiry
+        //    identically to get_session.
+        let lease_pre_expiry = store.begin_pat_attempt();
+        assert_eq!(store.purge_expired_sessions(now + 350).unwrap(), 2);
+        assert!(
+            !store
+                .save_pat_session(
+                    &lease_pre_expiry,
+                    &StoredSession {
+                        session_id: "pat_alice_after_purge".to_string(),
+                        login: "alice".to_string(),
+                        avatar_url: String::new(),
+                        has_private_scope: false,
+                        access_token: "ghp_stale".to_string(),
+                        expires_at: now + 900,
+                    },
+                    now + 351,
+                )
+                .unwrap()
+        );
+        drop(lease_pre_expiry);
+
+        // 4. Startup cleans legacy PAT rows left in OAuth `sessions` by an intermediate dev schema.
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_db = tmp.path().join("legacy_pat_kind.db");
+        let legacy_path = legacy_db.to_str().unwrap();
+        {
+            let raw = Connection::open(legacy_path).unwrap();
+            let future = Utc::now().timestamp() + 3600;
+            raw.execute_batch(
+                "CREATE TABLE sessions (
+                   session_id TEXT PRIMARY KEY,
+                   login TEXT NOT NULL,
+                   avatar_url TEXT NOT NULL,
+                   has_private_scope INTEGER NOT NULL,
+                   access_token TEXT NOT NULL,
+                   expires_at INTEGER NOT NULL,
+                   session_kind TEXT NOT NULL DEFAULT 'oauth'
+                 );",
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('oauth_keep', 'alice', '', 0, 'gho_1', ?1, 'oauth')",
+                params![future],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('legacy_pat_drop', 'bob', '', 0, 'ghp_1', ?1, 'pat')",
+                params![future],
+            )
+            .unwrap();
+        }
+        let cleaned = CacheStore::open(legacy_path, 3600).unwrap();
+        let check_now = Utc::now().timestamp();
+        assert!(
+            cleaned
+                .get_session("oauth_keep", check_now)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cleaned
+                .get_session("legacy_pat_drop", check_now)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

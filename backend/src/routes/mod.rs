@@ -77,6 +77,13 @@ impl AppState {
     }
 
     pub fn resolve_session(&self, headers: &HeaderMap) -> Result<Option<StoredSession>, AppError> {
+        Ok(self.resolve_session_with_kind(headers)?.map(|(s, _)| s))
+    }
+
+    pub fn resolve_session_with_kind(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<(StoredSession, bool)>, AppError> {
         let Some(raw_cookie) = extract_cookie(headers, SESSION_COOKIE_NAME) else {
             return Ok(None);
         };
@@ -86,7 +93,7 @@ impl AppState {
         else {
             return Ok(None);
         };
-        self.cache.get_session(&session_id, now_secs)
+        self.cache.get_session_with_kind(&session_id, now_secs)
     }
 
     /// Canonical private/public scope authorization shared by `/api/profile` and `/api/scan`.

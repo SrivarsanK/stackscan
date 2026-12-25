@@ -315,6 +315,14 @@ fn body_indicates_rate_limit(body: &str) -> bool {
         || lower.contains("abuse detection")
 }
 
+fn extract_rate_limit_reset(headers: &header::HeaderMap) -> Option<i64> {
+    headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&r| r > 0)
+}
+
 fn map_github_status(
     status: StatusCode,
     headers: &header::HeaderMap,
@@ -323,9 +331,9 @@ fn map_github_status(
 ) -> AppError {
     match status {
         StatusCode::NOT_FOUND => AppError::NotFound(format!("{context} not found on GitHub.")),
-        StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited(
-            "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
-                .to_string(),
+        StatusCode::TOO_MANY_REQUESTS => AppError::rate_limited(
+            "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits.",
+            extract_rate_limit_reset(headers),
         ),
         StatusCode::FORBIDDEN => {
             let is_rate_limit = headers
@@ -335,9 +343,9 @@ fn map_github_status(
                 || headers.contains_key(header::RETRY_AFTER)
                 || body_indicates_rate_limit(body);
             if is_rate_limit {
-                AppError::RateLimited(
-                    "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
-                        .to_string(),
+                AppError::rate_limited(
+                    "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits.",
+                    extract_rate_limit_reset(headers),
                 )
             } else {
                 AppError::Forbidden(format!(
@@ -899,16 +907,20 @@ mod tests {
         // Distinguish rate-limit 403 (primary, Retry-After, and secondary body message) from permission 403
         let mut rl_headers = header::HeaderMap::new();
         rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        rl_headers.insert("x-ratelimit-reset", "1800000000".parse().unwrap());
         assert!(matches!(
             map_github_status(StatusCode::FORBIDDEN, &rl_headers, "", "repo"),
-            AppError::RateLimited(_)
+            AppError::RateLimited {
+                reset: Some(1_800_000_000),
+                ..
+            }
         ));
 
         let mut retry_headers = header::HeaderMap::new();
         retry_headers.insert(header::RETRY_AFTER, "60".parse().unwrap());
         assert!(matches!(
             map_github_status(StatusCode::FORBIDDEN, &retry_headers, "", "repo"),
-            AppError::RateLimited(_)
+            AppError::RateLimited { reset: None, .. }
         ));
 
         let mut perm_headers = header::HeaderMap::new();
@@ -920,7 +932,7 @@ mod tests {
                 r#"{"message":"You have exceeded a secondary rate limit."}"#,
                 "repo"
             ),
-            AppError::RateLimited(_)
+            AppError::RateLimited { reset: None, .. }
         ));
         assert!(matches!(
             map_github_status(

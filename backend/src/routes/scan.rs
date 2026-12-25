@@ -122,12 +122,19 @@ pub async fn invalidate_profile(
     validate_same_origin_post(&headers, &state.config.public_base_url)?;
     let username = validate_username(&raw_username)?;
 
-    let Some(session) = state.resolve_session(&headers)? else {
+    let Some((session, is_pat_session)) = state.resolve_session_with_kind(&headers)? else {
         return Err(AppError::Unauthorized(
             "Authentication with a valid signed session is required to withdraw public cache snapshots."
                 .to_string(),
         ));
     };
+
+    if is_pat_session {
+        return Err(AppError::Forbidden(
+            "Public cache withdrawal requires signing in with GitHub OAuth rather than a read-only quota token."
+                .to_string(),
+        ));
+    }
 
     if !session.login.eq_ignore_ascii_case(username) {
         return Err(AppError::Forbidden(
@@ -267,7 +274,8 @@ pub async fn scan_sse(
             .run_profile_scan(&username, options, scope, token, refresh, tx.clone())
             .await
         {
-            let code = matches!(err, AppError::RateLimited(_)).then(|| "rate_limited".to_string());
+            let code =
+                matches!(err, AppError::RateLimited { .. }).then(|| "rate_limited".to_string());
             let _ = tx
                 .send(ScanSseEvent::Error {
                     message: err.public_message(),

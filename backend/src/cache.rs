@@ -9,6 +9,10 @@ use tracing::warn;
 use crate::error::AppError;
 use crate::models::{ProfileScanResult, ScanOptions, StoredSession};
 
+/// Short freshness TTL for rate-limit-degraded metadata snapshots so repeated anonymous hits
+/// stay cached without locking out full deep manifest scans for 24 hours.
+pub const DEGRADED_CACHE_TTL_SECS: i64 = 600;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
     Public,
@@ -442,6 +446,20 @@ impl CacheStore {
 
         let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
             .map_err(|e| AppError::Internal(format!("corrupt cached profile json: {e}")))?;
+
+        let effective_ttl = if parsed.degraded {
+            DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64)
+        } else {
+            self.ttl_secs as i64
+        };
+        if now_secs.saturating_sub(scanned_at) > effective_ttl {
+            let _ = conn.execute(
+                "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                params![user_key, scope_key, opt_key],
+            );
+            return Ok(None);
+        }
+
         Ok(Some(parsed))
     }
 
@@ -527,6 +545,29 @@ impl CacheStore {
             params![cutoff],
         )
         .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
+
+        // Never downgrade a fresh full scan with a rate-limit-degraded metadata snapshot.
+        if result.degraded {
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT payload_json, scanned_at FROM profile_cache
+                     WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                    params![lease.username_lower, lease.scope_key, lease.options_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to inspect existing profile cache: {e}"))
+                })?;
+
+            if let Some((existing_json, existing_ts)) = existing
+                && now_secs.saturating_sub(existing_ts) <= self.ttl_secs as i64
+                && serde_json::from_str::<ProfileScanResult>(&existing_json)
+                    .is_ok_and(|p| !p.degraded)
+            {
+                return Ok(false);
+            }
+        }
 
         let pool_sql = if is_public {
             "scope = 'public'"
@@ -1109,6 +1150,8 @@ mod tests {
             scanned_at: 1000,
             scope: scope.to_string(),
             demo: false,
+            degraded: false,
+            notice: None,
         }
     }
 

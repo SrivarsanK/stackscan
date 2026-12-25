@@ -168,7 +168,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/login", get(auth::login))
         .route("/api/auth/callback", get(auth::callback))
+        .route("/api/auth/token", post(auth::connect_token))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/rate-limit", get(scan::rate_limit_status))
         .route("/api/scan", get(scan::scan_sse))
         .route("/api/profile/{username}", get(scan::get_profile))
         .route(

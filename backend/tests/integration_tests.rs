@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,7 +20,9 @@ use stackscan_server::cache::{CacheScope, CacheStore};
 use stackscan_server::config::AppConfig;
 use stackscan_server::error::AppError;
 use stackscan_server::github::{GitHubClient, OAuthTokenExchange, OAuthUserInfo};
-use stackscan_server::models::{GitHubProfile, GitHubRepoSummary, ProfileScanResult, ScanOptions};
+use stackscan_server::models::{
+    GitHubProfile, GitHubRateLimit, GitHubRepoSummary, ProfileScanResult, ScanOptions,
+};
 use stackscan_server::routes::{AppState, build_router};
 use stackscan_server::session::{SESSION_COOKIE_NAME, sign_session_token};
 
@@ -34,7 +36,11 @@ struct MockGitHub {
     oauth_login: String,
     oauth_has_private_scope: bool,
     fail_tree_fetch: AtomicBool,
+    rate_limit_tree_fetch: AtomicBool,
+    rate_limit_profile_fetch: AtomicBool,
     unknown_user: AtomicBool,
+    anon_rate_limit_remaining: AtomicU32,
+    tree_fetch_calls: AtomicUsize,
 }
 
 impl MockGitHub {
@@ -48,7 +54,11 @@ impl MockGitHub {
             oauth_login: "alice".to_string(),
             oauth_has_private_scope: true,
             fail_tree_fetch: AtomicBool::new(false),
+            rate_limit_tree_fetch: AtomicBool::new(false),
+            rate_limit_profile_fetch: AtomicBool::new(false),
             unknown_user: AtomicBool::new(false),
+            anon_rate_limit_remaining: AtomicU32::new(4950),
+            tree_fetch_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -60,6 +70,12 @@ impl GitHubClient for MockGitHub {
         username: &str,
         _token: Option<&str>,
     ) -> Result<GitHubProfile, AppError> {
+        if self.rate_limit_profile_fetch.load(Ordering::SeqCst) {
+            return Err(AppError::RateLimited(
+                "GitHub API rate limit reached. Sign in with GitHub or configure GITHUB_PAT for higher limits."
+                    .to_string(),
+            ));
+        }
         if self.unknown_user.load(Ordering::SeqCst) {
             return Err(AppError::NotFound(format!(
                 "GitHub user '{username}' was not found."
@@ -105,6 +121,7 @@ impl GitHubClient for MockGitHub {
                 stargazers_count: (i as u64) * 3,
                 html_url: format!("https://github.com/{username}/repo-{i}"),
                 language: Some("Rust".to_string()),
+                topics: vec!["docker".to_string(), "tailwindcss".to_string()],
             });
         }
         Ok(repos)
@@ -132,6 +149,12 @@ impl GitHubClient for MockGitHub {
         _default_branch: &str,
         _token: Option<&str>,
     ) -> Result<Vec<String>, AppError> {
+        self.tree_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.rate_limit_tree_fetch.load(Ordering::SeqCst) {
+            return Err(AppError::RateLimited(
+                "GitHub API rate limit reached.".to_string(),
+            ));
+        }
         if self.fail_tree_fetch.load(Ordering::SeqCst) {
             return Err(AppError::Upstream(
                 "simulated tree fetch timeout".to_string(),
@@ -176,12 +199,79 @@ impl GitHubClient for MockGitHub {
         })
     }
 
-    async fn get_authenticated_user(&self, _access_token: &str) -> Result<OAuthUserInfo, AppError> {
+    async fn get_authenticated_user(&self, access_token: &str) -> Result<OAuthUserInfo, AppError> {
+        if access_token.contains("invalid") {
+            return Err(AppError::Unauthorized(
+                "GitHub authentication token is invalid or expired.".to_string(),
+            ));
+        }
+        if access_token.starts_with("ghp_repo") {
+            return Ok(OAuthUserInfo {
+                login: self.oauth_login.clone(),
+                avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
+                has_private_scope: true,
+                scopes: vec!["repo".to_string()],
+            });
+        }
+        if access_token.starts_with("ghp_write") {
+            return Ok(OAuthUserInfo {
+                login: self.oauth_login.clone(),
+                avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
+                has_private_scope: false,
+                scopes: vec!["public_repo".to_string()],
+            });
+        }
+        if access_token.starts_with("ghp_follow") {
+            return Ok(OAuthUserInfo {
+                login: self.oauth_login.clone(),
+                avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
+                has_private_scope: false,
+                scopes: vec!["read:user".to_string(), "user:follow".to_string()],
+            });
+        }
+        if access_token.starts_with("ghp_readonly")
+            || access_token.starts_with("github_pat_readonly")
+            || access_token.starts_with("github_pat_private")
+        {
+            return Ok(OAuthUserInfo {
+                login: self.oauth_login.clone(),
+                avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
+                has_private_scope: false,
+                scopes: vec![],
+            });
+        }
         Ok(OAuthUserInfo {
             login: self.oauth_login.clone(),
             avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
             has_private_scope: self.oauth_has_private_scope,
+            scopes: if self.oauth_has_private_scope {
+                vec!["read:user".to_string(), "repo".to_string()]
+            } else {
+                vec!["read:user".to_string()]
+            },
         })
+    }
+
+    async fn get_rate_limit(&self, token: Option<&str>) -> Result<GitHubRateLimit, AppError> {
+        let reset = Utc::now().timestamp() + 3600;
+        if token.is_some() {
+            Ok(GitHubRateLimit {
+                limit: 5000,
+                remaining: 4990,
+                reset,
+            })
+        } else {
+            let rem = self.anon_rate_limit_remaining.load(Ordering::SeqCst);
+            Ok(GitHubRateLimit {
+                limit: if rem > 60 { 5000 } else { 60 },
+                remaining: rem,
+                reset,
+            })
+        }
+    }
+
+    async fn token_can_access_private_repos(&self, access_token: &str) -> Result<bool, AppError> {
+        Ok(access_token.contains("private"))
     }
 }
 
@@ -410,6 +500,8 @@ async fn private_cache_blocked_without_signed_session_and_forged_github_user_coo
         scanned_at: Utc::now().timestamp_millis(),
         scope: "private".to_string(),
         demo: false,
+        degraded: false,
+        notice: None,
     };
     state
         .cache
@@ -1395,4 +1487,515 @@ async fn owner_invalidate_fences_concurrent_inflight_public_scan_over_http() {
         .await
         .unwrap();
     assert_eq!(after.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn token_auth_rejects_csrf_bad_format_invalid_and_elevated_tokens() {
+    let mut cfg = test_config(4, 100);
+    cfg.github_client_id = None;
+    cfg.github_client_secret = None;
+    let (app, _) = build_test_app(cfg, Arc::new(MockGitHub::new(2, 0)));
+
+    // GET not allowed
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/auth/token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Cross-site POST rejected (CSRF)
+    let cross_site = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from(r#"{"token":"ghp_readonly_token_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+    // Missing Origin / Sec-Fetch-Site rejected
+    let missing_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"ghp_readonly_token_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+    // Wrong origin rejected
+    let wrong_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("origin", "https://evil.example")
+                .body(Body::from(r#"{"token":"ghp_readonly_token_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+
+    // Disallowed prefixes, malformed tokens, and elevated/private/write scopes -> 400
+    for bad_token in [
+        "",
+        "gho_cli_write_token_must_be_rejected",
+        "ghp_short",
+        "ghp_has spaces inside 12345",
+        "ghp_repo_scope_123456",
+        "ghp_write_scope_123456",
+        "ghp_follow_scope_123456",
+        "github_pat_private_access_123456",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(
+                        serde_json::json!({ "token": bad_token }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for token {bad_token}"
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let txt = body_text(resp).await;
+        if !bad_token.is_empty() {
+            assert!(!txt.contains(bad_token), "token must never be echoed back");
+        }
+    }
+
+    // Invalid token rejected by GitHub GET /user -> 401
+    let invalid_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(r#"{"token":"ghp_invalid_token_123456"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(invalid_resp.headers().get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_private_repos() {
+    let mut cfg = test_config(4, 100);
+    cfg.github_client_id = None;
+    cfg.github_client_secret = None;
+    let mock = Arc::new(MockGitHub::new(2, 0));
+    let (app, state) = build_test_app(cfg, Arc::clone(&mock));
+
+    // Seed alice's private scan in PrivateOwner scope to confirm PAT session cannot read it
+    let opts = ScanOptions {
+        include_private: true,
+        include_forks: false,
+        include_archived: false,
+        limit: 30,
+    };
+    state
+        .cache
+        .set_profile(
+            "alice",
+            &CacheScope::PrivateOwner("alice".to_string()),
+            opts,
+            &ProfileScanResult {
+                profile: GitHubProfile {
+                    login: "alice".to_string(),
+                    name: Some("Alice".to_string()),
+                    avatar_url: String::new(),
+                    bio: None,
+                    public_repos: 1,
+                    html_url: "https://github.com/alice".to_string(),
+                },
+                languages: BTreeMap::from([("Rust".to_string(), 999)]),
+                technologies: BTreeMap::from([("private-only-tech".to_string(), 1)]),
+                repos: vec![],
+                scanned_at: Utc::now().timestamp_millis(),
+                scope: "private".to_string(),
+                demo: false,
+                degraded: false,
+                notice: None,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+
+    // 1. Connect valid read-only fine-grained PAT
+    let raw_pat = "github_pat_readonly_valid_1234567890";
+    let connect_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("origin", "http://localhost:8080")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(
+                    serde_json::json!({ "token": raw_pat }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(connect_resp.status(), StatusCode::OK);
+    assert_eq!(
+        connect_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+
+    let set_cookie = connect_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.starts_with(&format!("{SESSION_COOKIE_NAME}=")));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(!set_cookie.contains(raw_pat));
+
+    let body_str = body_text(connect_resp).await;
+    assert!(!body_str.contains(raw_pat), "PAT must never be echoed back");
+    let body_json: Value = serde_json::from_str(&body_str).unwrap();
+    assert_eq!(body_json["authenticated"], true);
+    assert_eq!(body_json["oauth_enabled"], false);
+    assert_eq!(body_json["token_auth_enabled"], true);
+    assert_eq!(body_json["user"]["login"], "alice");
+    assert_eq!(body_json["user"]["has_private_scope"], false);
+
+    let session_cookie_1 = extract_cookie_pair(&set_cookie);
+
+    // 2. /api/auth/me and /api/rate-limit recognize the signed session
+    let me_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let me_json: Value = serde_json::from_str(&body_text(me_resp).await).unwrap();
+    assert_eq!(me_json["authenticated"], true);
+    assert_eq!(me_json["token_auth_enabled"], true);
+    assert_eq!(me_json["user"]["has_private_scope"], false);
+
+    let rl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rate-limit")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rl_resp.status(), StatusCode::OK);
+    let rl_json: Value = serde_json::from_str(&body_text(rl_resp).await).unwrap();
+    assert_eq!(rl_json["limit"], 5000);
+    assert_eq!(rl_json["authenticated"], true);
+    assert_eq!(rl_json["source"], "user_session");
+
+    // 3. Private isolation: PAT session CANNOT read private cache or start private scan
+    let priv_profile = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/alice?private=true")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv_profile.status(), StatusCode::FORBIDDEN);
+
+    let priv_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=alice&private=true")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv_scan.status(), StatusCode::FORBIDDEN);
+
+    // 4. Session rotation: connecting a new PAT revokes the previous session cookie
+    let rotate_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::from(r#"{"token":"ghp_readonly_second_token_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    let session_cookie_2 = extract_cookie_pair(
+        rotate_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    assert_ne!(session_cookie_1, session_cookie_2);
+
+    let old_me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::COOKIE, &session_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let old_me_json: Value = serde_json::from_str(&body_text(old_me).await).unwrap();
+    assert_eq!(old_me_json["authenticated"], false);
+
+    let new_me = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::COOKIE, &session_cookie_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let new_me_json: Value = serde_json::from_str(&body_text(new_me).await).unwrap();
+    assert_eq!(new_me_json["authenticated"], true);
+}
+
+#[tokio::test]
+async fn graceful_rate_limit_fallback_uses_metadata_and_never_downgrades_full_cache() {
+    let mock = Arc::new(MockGitHub::new(4, 0));
+    mock.anon_rate_limit_remaining.store(5, Ordering::SeqCst);
+    let (app, _) = build_test_app(test_config(2, 100), Arc::clone(&mock));
+
+    // 1. Live /api/rate-limit reports low anonymous remaining quota
+    let rl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rate-limit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rl_resp.status(), StatusCode::OK);
+    let rl_json: Value = serde_json::from_str(&body_text(rl_resp).await).unwrap();
+    assert_eq!(rl_json["limit"], 60);
+    assert_eq!(rl_json["remaining"], 5);
+    assert_eq!(rl_json["source"], "anonymous");
+
+    // 2. Scan with remaining=5 (below threshold 12) degrades cleanly to repo language + topic metadata
+    //    without issuing any expensive tree fetches!
+    let degraded_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(degraded_scan.status(), StatusCode::OK);
+    let sse = body_text(degraded_scan).await;
+    assert!(sse.contains("event: done"));
+    assert!(!sse.contains("event: error"));
+    assert_eq!(
+        mock.tree_fetch_calls.load(Ordering::SeqCst),
+        0,
+        "tree fetches must be skipped when rate limit headroom is below threshold"
+    );
+
+    // 3. Degraded metadata snapshot is cached reliably so repeated hits cost zero GitHub calls
+    let cached_degraded = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_degraded.status(), StatusCode::OK);
+    let deg_json: Value = serde_json::from_str(&body_text(cached_degraded).await).unwrap();
+    assert_eq!(deg_json["degraded"], true);
+    assert!(deg_json["notice"].as_str().is_some());
+    assert_eq!(deg_json["languages"]["Rust"], 4);
+    assert_eq!(deg_json["technologies"]["docker"], 4);
+    assert_eq!(deg_json["technologies"]["tailwindcss"], 4);
+    assert_eq!(deg_json["technologies"]["rust"], 4);
+
+    // 4. Once rate limit recovers (or user signs in), refresh upgrades cache to full manifest scan
+    mock.anon_rate_limit_remaining.store(4950, Ordering::SeqCst);
+    let full_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat&refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_scan.status(), StatusCode::OK);
+    let _ = body_text(full_scan).await;
+    assert_eq!(mock.tree_fetch_calls.load(Ordering::SeqCst), 4);
+
+    let cached_full = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_full.status(), StatusCode::OK);
+    let full_json: Value = serde_json::from_str(&body_text(cached_full).await).unwrap();
+    assert_eq!(full_json["degraded"], false);
+    assert_eq!(full_json["technologies"]["axum"], 4);
+
+    // 5. Subsequent degraded refresh MUST NOT overwrite the richer full cached snapshot
+    mock.anon_rate_limit_remaining.store(3, Ordering::SeqCst);
+    let low_refresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat&refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low_refresh.status(), StatusCode::OK);
+    let _ = body_text(low_refresh).await;
+
+    let preserved_full = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/octocat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved_full.status(), StatusCode::OK);
+    let preserved_json: Value = serde_json::from_str(&body_text(preserved_full).await).unwrap();
+    assert_eq!(preserved_json["degraded"], false);
+    assert_eq!(preserved_json["technologies"]["axum"], 4);
+}
+
+#[tokio::test]
+async fn mid_scan_rate_limit_degrades_gracefully_and_profile_rate_limit_emits_typed_error() {
+    let mock = Arc::new(MockGitHub::new(3, 0));
+    mock.rate_limit_tree_fetch.store(true, Ordering::SeqCst);
+    let (app, _) = build_test_app(test_config(1, 100), Arc::clone(&mock));
+
+    // Mid-scan 403/429 on tree fetch triggers immediate degradation instead of failing with zero techs
+    let scan_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=midlimit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan_resp.status(), StatusCode::OK);
+    let sse = body_text(scan_resp).await;
+    assert!(sse.contains("event: done"));
+    assert!(!sse.contains("event: error"));
+    // First repo hit 403 -> marked budget degraded -> remaining repos skipped tree fetch!
+    assert_eq!(mock.tree_fetch_calls.load(Ordering::SeqCst), 1);
+
+    let cached = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/midlimit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), StatusCode::OK);
+    let json: Value = serde_json::from_str(&body_text(cached).await).unwrap();
+    assert_eq!(json["degraded"], true);
+    assert_eq!(json["technologies"]["docker"], 3);
+    assert_eq!(json["technologies"]["rust"], 3);
+
+    // Exhausted quota before profile fetch emits SSE error with structured code="rate_limited"
+    mock.rate_limit_profile_fetch.store(true, Ordering::SeqCst);
+    let hard_limited = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=hardlimit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hard_limited.status(), StatusCode::OK);
+    let err_sse = body_text(hard_limited).await;
+    assert!(err_sse.contains("event: error"));
+    assert!(err_sse.contains(r#""code":"rate_limited""#));
 }

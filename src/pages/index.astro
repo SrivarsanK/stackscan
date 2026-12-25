@@ -154,14 +154,18 @@ import Layout from '../layouts/Layout.astro';
 	function applyAuthState(detail: AuthState): void {
 		authState = detail;
 
-		if (authState.oauth_enabled && privateWrapper) {
-			privateWrapper.style.display = 'flex';
+		if (privateWrapper) {
+			privateWrapper.style.display = authState.oauth_enabled ? 'flex' : 'none';
 		}
 
-		if (authState.authenticated && authState.user && userCta && scanMineBtn && scanMineLabel) {
-			userCta.style.display = 'flex';
-			scanMineBtn.dataset.username = authState.user.login;
-			scanMineLabel.textContent = `Scan my profile (@${authState.user.login})`;
+		if (userCta && scanMineBtn && scanMineLabel) {
+			if (authState.authenticated && authState.user) {
+				userCta.style.display = 'flex';
+				scanMineBtn.dataset.username = authState.user.login;
+				scanMineLabel.textContent = `Scan my profile (@${authState.user.login})`;
+			} else {
+				userCta.style.display = 'none';
+			}
 		}
 	}
 

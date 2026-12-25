@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 
 use crate::error::AppError;
-use crate::models::{GitHubProfile, GitHubRepoSummary, ScanOptions};
+use crate::models::{GitHubProfile, GitHubRateLimit, GitHubRepoSummary, ScanOptions};
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const USER_AGENT: &str = "StackScan-Rust/1.0";
+const ANON_RATE_LIMIT_CACHE_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct OAuthTokenExchange {
@@ -22,6 +25,33 @@ pub struct OAuthUserInfo {
     pub login: String,
     pub avatar_url: String,
     pub has_private_scope: bool,
+    pub scopes: Vec<String>,
+}
+
+impl OAuthUserInfo {
+    /// Returns true if the token carries `repo` or any non-read-only classic OAuth scope.
+    #[must_use]
+    pub fn has_disallowed_pat_scopes(&self) -> bool {
+        if self.has_private_scope {
+            return true;
+        }
+        self.scopes.iter().any(|s| !is_readonly_pat_scope(s))
+    }
+}
+
+#[must_use]
+pub fn is_readonly_pat_scope(scope: &str) -> bool {
+    matches!(
+        scope.trim().to_ascii_lowercase().as_str(),
+        "" | "read:user"
+            | "user:email"
+            | "read:org"
+            | "read:packages"
+            | "read:project"
+            | "read:gpg_key"
+            | "read:ssh_signing_key"
+            | "read:discussion"
+    )
 }
 
 #[async_trait]
@@ -72,6 +102,10 @@ pub trait GitHubClient: Send + Sync {
     ) -> Result<OAuthTokenExchange, AppError>;
 
     async fn get_authenticated_user(&self, access_token: &str) -> Result<OAuthUserInfo, AppError>;
+
+    async fn get_rate_limit(&self, token: Option<&str>) -> Result<GitHubRateLimit, AppError>;
+
+    async fn token_can_access_private_repos(&self, access_token: &str) -> Result<bool, AppError>;
 }
 
 pub struct ReqwestGitHubClient {
@@ -79,6 +113,7 @@ pub struct ReqwestGitHubClient {
     api_base: String,
     oauth_base: String,
     fallback_pat: Option<String>,
+    anon_rate_limit: Mutex<Option<(Instant, GitHubRateLimit)>>,
 }
 
 impl ReqwestGitHubClient {
@@ -100,11 +135,43 @@ impl ReqwestGitHubClient {
             api_base: api_base.trim_end_matches('/').to_string(),
             oauth_base: oauth_base.trim_end_matches('/').to_string(),
             fallback_pat,
+            anon_rate_limit: Mutex::new(None),
         })
     }
 
     fn effective_token<'a>(&'a self, token: Option<&'a str>) -> Option<&'a str> {
         token.or(self.fallback_pat.as_deref())
+    }
+
+    fn record_rate_limit(&self, user_token: Option<&str>, headers: &header::HeaderMap) {
+        // Only cache the shared anonymous / server-PAT quota; never mix per-user session quotas.
+        if user_token.is_some() {
+            return;
+        }
+        if let Some(rl) = parse_rate_limit_headers(headers) {
+            let mut slot = self
+                .anon_rate_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some((Instant::now(), rl));
+        }
+    }
+
+    fn cached_anon_rate_limit(&self) -> Option<GitHubRateLimit> {
+        let now_instant = Instant::now();
+        let now_unix = Utc::now().timestamp();
+        let slot = self
+            .anon_rate_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (captured_at, rl) = (*slot)?;
+        if now_instant.duration_since(captured_at) < ANON_RATE_LIMIT_CACHE_TTL
+            && (rl.reset <= 0 || rl.reset > now_unix)
+        {
+            Some(rl)
+        } else {
+            None
+        }
     }
 
     fn api_get(&self, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
@@ -147,6 +214,38 @@ struct AuthenticatedUserRaw {
     avatar_url: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RateLimitRaw {
+    resources: RateLimitResourcesRaw,
+}
+
+#[derive(Debug, Deserialize)]
+struct RateLimitResourcesRaw {
+    core: GitHubRateLimit,
+}
+
+#[must_use]
+pub fn parse_rate_limit_headers(headers: &header::HeaderMap) -> Option<GitHubRateLimit> {
+    let limit = headers
+        .get("x-ratelimit-limit")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    Some(GitHubRateLimit {
+        limit,
+        remaining,
+        reset,
+    })
+}
+
 fn map_github_status(status: StatusCode, context: &str) -> AppError {
     match status {
         StatusCode::NOT_FOUND => AppError::NotFound(format!("{context} not found on GitHub.")),
@@ -174,6 +273,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("GitHub profile request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if !resp.status().is_success() {
             return Err(map_github_status(
@@ -211,6 +311,7 @@ impl GitHubClient for ReqwestGitHubClient {
                 .send()
                 .await
                 .map_err(|e| AppError::Upstream(format!("GitHub repos request failed: {e}")))?;
+            self.record_rate_limit(token, resp.headers());
 
             if !resp.status().is_success() {
                 return Err(map_github_status(
@@ -268,6 +369,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("languages request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::NO_CONTENT {
             return Ok(BTreeMap::new());
@@ -302,6 +404,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("git tree request failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if matches!(
             resp.status(),
@@ -362,6 +465,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("manifest fetch failed: {e}")))?;
+        self.record_rate_limit(token, resp.headers());
 
         if matches!(
             resp.status(),
@@ -473,10 +577,12 @@ impl GitHubClient for ReqwestGitHubClient {
             .get("x-oauth-scopes")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let has_private_scope = scopes_header
+        let scopes: Vec<String> = scopes_header
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
-            .any(|s| s == "repo");
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_private_scope = scopes.iter().any(|s| s == "repo");
 
         let user = resp
             .json::<AuthenticatedUserRaw>()
@@ -487,7 +593,84 @@ impl GitHubClient for ReqwestGitHubClient {
             login: user.login,
             avatar_url: user.avatar_url,
             has_private_scope,
+            scopes,
         })
+    }
+
+    async fn get_rate_limit(&self, token: Option<&str>) -> Result<GitHubRateLimit, AppError> {
+        if token.is_none()
+            && let Some(cached) = self.cached_anon_rate_limit()
+        {
+            return Ok(cached);
+        }
+
+        let resp = self
+            .api_get("/rate_limit", token)
+            .send()
+            .await
+            .map_err(|e| AppError::Upstream(format!("GitHub rate limit request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(map_github_status(resp.status(), "rate limit"));
+        }
+
+        let raw = resp
+            .json::<RateLimitRaw>()
+            .await
+            .map_err(|e| AppError::Upstream(format!("failed to decode GitHub rate limit: {e}")))?;
+        let core = raw.resources.core;
+
+        if token.is_none() {
+            let mut slot = self
+                .anon_rate_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some((Instant::now(), core));
+        }
+
+        Ok(core)
+    }
+
+    async fn token_can_access_private_repos(&self, access_token: &str) -> Result<bool, AppError> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/user/repos?visibility=private&per_page=1",
+                self.api_base
+            ))
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::Upstream(format!("failed to verify token repository scope: {e}"))
+            })?;
+
+        let status = resp.status();
+        if status == StatusCode::FORBIDDEN {
+            // Fine-grained PATs limited to public repos return 403 ("Resource not accessible by PAT")
+            // with non-zero rate-limit remaining. Distinguish that from a true rate limit.
+            let exhausted = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.trim() == "0");
+            if exhausted {
+                return Err(map_github_status(status, "token scope check"));
+            }
+            return Ok(false);
+        }
+
+        if !status.is_success() {
+            return Err(map_github_status(status, "token scope check"));
+        }
+
+        let repos = resp
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .map_err(|e| AppError::Upstream(format!("failed to decode token scope check: {e}")))?;
+        Ok(!repos.is_empty())
     }
 }
 
@@ -591,5 +774,50 @@ mod tests {
         assert!(capped.iter().any(|p| p == "package.json"));
         assert!(capped.iter().any(|p| p == "Cargo.toml"));
         assert!(capped.iter().any(|p| p == ".github/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn parses_rate_limit_headers_and_checks_readonly_pat_scopes() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "4988".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1766647200".parse().unwrap());
+
+        let parsed = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(parsed.limit, 5000);
+        assert_eq!(parsed.remaining, 4988);
+        assert_eq!(parsed.reset, 1_766_647_200);
+
+        let readonly = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: vec!["read:user".to_string()],
+        };
+        assert!(!readonly.has_disallowed_pat_scopes());
+
+        let zero_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: vec![],
+        };
+        assert!(!zero_scope.has_disallowed_pat_scopes());
+
+        let write_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: vec!["public_repo".to_string()],
+        };
+        assert!(write_scope.has_disallowed_pat_scopes());
+
+        let follow_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: vec!["user:follow".to_string()],
+        };
+        assert!(follow_scope.has_disallowed_pat_scopes());
     }
 }

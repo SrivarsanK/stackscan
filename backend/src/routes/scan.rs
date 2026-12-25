@@ -150,6 +150,47 @@ pub async fn invalidate_profile(
     Ok(resp)
 }
 
+/// Reports live GitHub core API rate-limit status for the caller's effective public scan identity.
+pub async fn rate_limit_status(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
+    if let Err(retry_after) = state.api_limiter.check(ip) {
+        return Ok(rate_limited_response(retry_after));
+    }
+
+    let session = state.resolve_session(&headers)?;
+    let session_public_token = session
+        .as_ref()
+        .filter(|s| !s.has_private_scope)
+        .map(|s| s.access_token.as_str());
+
+    let source = if session_public_token.is_some() {
+        "user_session"
+    } else if state.config.github_pat.is_some() {
+        "server_pat"
+    } else {
+        "anonymous"
+    };
+
+    let rl = state.github.get_rate_limit(session_public_token).await?;
+    let mut resp = Json(json!({
+        "limit": rl.limit,
+        "remaining": rl.remaining,
+        "reset": rl.reset,
+        "authenticated": session.is_some(),
+        "source": source,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
+}
+
 pub async fn scan_sse(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -206,9 +247,11 @@ pub async fn scan_sse(
             .run_profile_scan(&username, options, scope, token, refresh, tx.clone())
             .await
         {
+            let code = matches!(err, AppError::RateLimited(_)).then(|| "rate_limited".to_string());
             let _ = tx
                 .send(ScanSseEvent::Error {
                     message: err.public_message(),
+                    code,
                 })
                 .await;
         }

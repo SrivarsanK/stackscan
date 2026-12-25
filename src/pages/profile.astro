@@ -182,7 +182,48 @@ import Layout from '../layouts/Layout.astro';
   .error-msg { flex: 1 1 240px; }
   .error-msg h4 { font-size: 0.95rem; margin-bottom: 4px; }
   .error-msg p { font-size: 0.85rem; color: var(--text-secondary); }
-  .error-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  .error-actions { display: flex; gap: 10px; flex-wrap: wrap; width: 100%; margin-top: 4px; }
+
+  .degraded-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    padding: 18px 24px;
+    border-color: rgba(245, 158, 11, 0.42);
+    background: rgba(245, 158, 11, 0.06);
+  }
+
+  .degraded-banner-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1 1 320px;
+  }
+
+  .degraded-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #fcd34d;
+  }
+
+  .degraded-banner-copy p {
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .degraded-banner-actions {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
 
   /* Dashboard Layout */
   .dashboard {

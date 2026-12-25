@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::error::AppError;
 use crate::models::{PublicSessionUser, StoredSession};
 use crate::routes::AppState;
+use crate::routes::scan::rate_limited_response;
 use crate::session::{
     OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, OAuthStatePayload, SESSION_COOKIE_NAME,
     SESSION_TTL_SECS, build_clear_cookie, build_set_cookie, extract_cookie, random_hex_32,
@@ -33,6 +34,38 @@ pub struct CallbackQuery {
     pub state: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ConnectTokenRequest {
+    pub token: String,
+}
+
+const MIN_PAT_LEN: usize = 10;
+const MAX_PAT_LEN: usize = 512;
+
+fn validate_pat_format(raw: &str) -> Result<&str, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "Please paste a GitHub Personal Access Token.".to_string(),
+        ));
+    }
+    if !(trimmed.starts_with("github_pat_") || trimmed.starts_with("ghp_")) {
+        return Err(AppError::BadRequest(
+            "Only GitHub Personal Access Tokens starting with 'github_pat_' or 'ghp_' are accepted."
+                .to_string(),
+        ));
+    }
+    if trimmed.len() < MIN_PAT_LEN
+        || trimmed.len() > MAX_PAT_LEN
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(AppError::BadRequest(
+            "Invalid GitHub Personal Access Token format.".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
 pub async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -42,6 +75,7 @@ pub async fn me(
     let body = Json(json!({
         "authenticated": user.is_some(),
         "oauth_enabled": state.config.oauth_enabled(),
+        "token_auth_enabled": true,
         "user": user,
     }));
 
@@ -220,6 +254,94 @@ pub async fn callback(
         response.headers_mut().append(header::SET_COOKIE, val);
     }
     if let Ok(val) = HeaderValue::from_str(&clear_state_cookie) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+
+    Ok(response)
+}
+
+/// Validates a user-supplied read-only GitHub PAT via `GET /user` and creates a standard
+/// signed HttpOnly server-side session cookie without ever storing tokens in browser storage
+/// or echoing the token back in any response.
+pub async fn connect_token(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(payload): Json<ConnectTokenRequest>,
+) -> Result<Response, AppError> {
+    let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
+    if let Err(retry_after) = state.scan_limiter.check(ip) {
+        return Ok(rate_limited_response(retry_after));
+    }
+
+    validate_same_origin_post(&headers, &state.config.public_base_url)?;
+    let token = validate_pat_format(&payload.token)?;
+
+    let user_info = state.github.get_authenticated_user(token).await?;
+    if user_info.has_disallowed_pat_scopes() {
+        return Err(AppError::BadRequest(
+            "Token has private or write scopes. For security, please connect a read-only public token (no scopes selected for classic tokens, or Public Repositories read-only for fine-grained tokens)."
+                .to_string(),
+        ));
+    }
+
+    if token.starts_with("github_pat_")
+        && state.github.token_can_access_private_repos(token).await?
+    {
+        return Err(AppError::BadRequest(
+            "This fine-grained token has access to private repositories. Please create a token limited to Public Repositories (read-only)."
+                .to_string(),
+        ));
+    }
+
+    let now_secs = Utc::now().timestamp();
+    if let Some(raw_cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        && let Some(old_session_id) =
+            verify_session_token(&state.config.session_secret, &raw_cookie, now_secs)
+    {
+        state.cache.delete_session(&old_session_id)?;
+    }
+
+    let session_id = random_hex_32()?;
+    let expires_at = now_secs + SESSION_TTL_SECS;
+
+    let stored = StoredSession {
+        session_id: session_id.clone(),
+        login: user_info.login,
+        avatar_url: user_info.avatar_url,
+        has_private_scope: false,
+        access_token: token.to_string(),
+        expires_at,
+    };
+    state.cache.save_session(&stored, now_secs)?;
+
+    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
+    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
+    let secure = state.config.cookie_secure_for(&headers, peer_ip);
+    let session_cookie = build_set_cookie(
+        SESSION_COOKIE_NAME,
+        &signed_session,
+        SESSION_TTL_SECS,
+        secure,
+    );
+
+    let public_user = PublicSessionUser::from(&stored);
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "authenticated": true,
+            "oauth_enabled": state.config.oauth_enabled(),
+            "token_auth_enabled": true,
+            "user": public_user,
+        })),
+    )
+        .into_response();
+
+    if let Ok(val) = HeaderValue::from_str(&session_cookie) {
         response.headers_mut().append(header::SET_COOKIE, val);
     }
     response.headers_mut().insert(

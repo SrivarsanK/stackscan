@@ -258,6 +258,8 @@ mod tests {
             scanned_at: 0,
             scope: "public".to_string(),
             demo: false,
+            degraded: false,
+            notice: None,
         };
 
         let card = render_profile_badge(&profile, BadgeTheme::Dark, BadgeStyle::Card);

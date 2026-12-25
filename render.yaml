@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: stackscan
+    runtime: docker
+    # Starter (paid) plan is required on Render to attach a persistent disk for SQLite WAL.
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    disk:
+      name: stackscan-sqlite
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 8080
+      - key: STATIC_DIR
+        value: /app/dist
+      - key: DATABASE_PATH
+        value: /data/stackscan.db
+      - key: TRUST_PROXY
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_REDIRECT_URI
+        sync: false
+      - key: GITHUB_PAT
+        sync: false

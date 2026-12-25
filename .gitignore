@@ -1,31 +1,34 @@
-# build output
+# Build artifacts
 dist/
+target/
+backend/target/
 
-# generated types
+# Generated types
 .astro/
 
-# dependencies
+# Dependencies
 node_modules/
 
-# logs
+# Logs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 dev.log
 
-# environment variables
+# Environment variables
 .env
-.env.production
+.env.*
+!.env.example
 
-# macOS-specific files
-.DS_Store
-
-# jetbrains setting folder
-.idea/
-
-# runtime scan cache
+# Runtime data & SQLite cache
 .cache/
+data/
+*.db
+*.db-wal
+*.db-shm
 
-# IDE tooling config
+# OS and IDE files
+.DS_Store
+.idea/
 .impeccable/

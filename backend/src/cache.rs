@@ -35,6 +35,27 @@ pub struct InvalidationCounts {
     pub deleted_repos: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_profile_rows: usize,
+    pub max_profile_bytes: u64,
+    pub max_repo_rows: usize,
+    pub max_repo_bytes: u64,
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            // Hard 48 MiB total scan cache ceiling reserves >95% of a 1 GiB persistent disk
+            // for SQLite WAL and OAuth session login/logout writes.
+            max_profile_rows: 1_000,
+            max_profile_bytes: 32 * 1024 * 1024,
+            max_repo_rows: 10_000,
+            max_repo_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FenceState {
     next_gen: u64,
@@ -87,10 +108,19 @@ pub struct CacheStore {
     conn: Mutex<Connection>,
     fence: Arc<Mutex<FenceState>>,
     ttl_secs: u64,
+    limits: CacheLimits,
 }
 
 impl CacheStore {
     pub fn open(database_path: &str, ttl_secs: u64) -> Result<Self, AppError> {
+        Self::open_with_limits(database_path, ttl_secs, CacheLimits::default())
+    }
+
+    pub fn open_with_limits(
+        database_path: &str,
+        ttl_secs: u64,
+        limits: CacheLimits,
+    ) -> Result<Self, AppError> {
         let conn = if database_path == ":memory:" {
             Connection::open_in_memory()
         } else {
@@ -106,7 +136,8 @@ impl CacheStore {
         .map_err(|e| AppError::Internal(format!("failed to open SQLite database: {e}")))?;
 
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
@@ -143,7 +174,8 @@ impl CacheStore {
 
              DROP TABLE IF EXISTS profile_invalidations;
 
-             CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);",
+             CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);",
         )
         .map_err(|e| AppError::Internal(format!("failed to initialize SQLite schema: {e}")))?;
 
@@ -178,6 +210,12 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to migrate profile_cache: {e}")))?;
         }
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_profile_cache_eviction ON profile_cache(scanned_at, generation)",
+            [],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
+
         let max_gen: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(generation), 0) FROM profile_cache",
@@ -195,6 +233,7 @@ impl CacheStore {
                 entries: HashMap::new(),
             })),
             ttl_secs,
+            limits,
         })
     }
 
@@ -209,15 +248,14 @@ impl CacheStore {
     }
 
     /// Allocates a strictly ordered cache-owned generation lease for an in-flight scan.
-    /// When `is_refresh` is true, earlier in-flight scans for the same `(username, scope, options)`
-    /// are fenced from publishing over this refresh while unrelated variants remain untouched.
+    /// Does not preemptively veto earlier in-flight scans until a newer scan actually publishes
+    /// (or an authenticated owner explicitly withdraws public cache via `invalidate_public_profiles`).
     #[must_use]
     pub fn begin_scan(
         &self,
         username: &str,
         scope: &CacheScope,
         options: ScanOptions,
-        is_refresh: bool,
     ) -> ScanLease {
         let username_lower = username.to_ascii_lowercase();
         let scope_key = scope.as_db_key();
@@ -235,13 +273,6 @@ impl CacheStore {
             .entry((username_lower.clone(), scope_key.clone()))
             .or_default();
         entry.active_scans = entry.active_scans.saturating_add(1);
-        if is_refresh {
-            entry
-                .variant_min_gen
-                .entry(options_key.clone())
-                .and_modify(|min_g| *min_g = (*min_g).max(generation))
-                .or_insert(generation);
-        }
 
         ScanLease {
             fence: Arc::clone(&self.fence),
@@ -312,6 +343,8 @@ impl CacheStore {
     }
 
     /// Reads the freshest valid public profile cache entry for a username (used by SVG badge).
+    /// Filters out expired rows before ordering by monotonic generation so an expired
+    /// higher-generation variant can never hide a valid lower-generation variant.
     pub fn get_latest_public_profile(
         &self,
         username: &str,
@@ -322,29 +355,27 @@ impl CacheStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let user_key = username.to_ascii_lowercase();
+        let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
 
-        let row: Option<(String, i64, String)> = conn
+        let _ = conn.execute(
+            "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = 'public' AND scanned_at < ?2",
+            params![user_key, cutoff],
+        );
+
+        let row: Option<String> = conn
             .query_row(
-                "SELECT payload_json, scanned_at, options_key FROM profile_cache
-                 WHERE username_lower = ?1 AND scope = 'public'
+                "SELECT payload_json FROM profile_cache
+                 WHERE username_lower = ?1 AND scope = 'public' AND scanned_at >= ?2
                  ORDER BY generation DESC, scanned_at DESC LIMIT 1",
-                params![user_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                params![user_key, cutoff],
+                |r| r.get(0),
             )
             .optional()
             .map_err(|e| AppError::Internal(format!("badge cache query failed: {e}")))?;
 
-        let Some((payload_json, scanned_at, opt_key)) = row else {
+        let Some(payload_json) = row else {
             return Ok(None);
         };
-
-        if now_secs.saturating_sub(scanned_at) > self.ttl_secs as i64 {
-            let _ = conn.execute(
-                "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = 'public' AND options_key = ?2",
-                params![user_key, opt_key],
-            );
-            return Ok(None);
-        }
 
         let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
             .map_err(|e| AppError::Internal(format!("corrupt cached badge json: {e}")))?;
@@ -359,14 +390,14 @@ impl CacheStore {
         result: &ProfileScanResult,
         now_secs: i64,
     ) -> Result<(), AppError> {
-        let lease = self.begin_scan(username, scope, options, false);
+        let lease = self.begin_scan(username, scope, options);
         let _ = self.set_profile_with_lease(&lease, result, now_secs)?;
         Ok(())
     }
 
-    /// Writes a profile snapshot using the cache-owned monotonic generation lease.
-    /// Returns `Ok(true)` if published or `Ok(false)` if fenced by a newer refresh or
-    /// owner-authorized withdrawal, without relying on wall-clock ordering.
+    /// Writes a profile snapshot using the cache-owned monotonic generation lease while enforcing
+    /// the hard profile cache row/byte budget so scan data can never exhaust disk reserved for sessions.
+    /// Returns `Ok(true)` if published or `Ok(false)` if fenced or larger than the cache budget.
     pub fn set_profile_with_lease(
         &self,
         lease: &ScanLease,
@@ -375,9 +406,13 @@ impl CacheStore {
     ) -> Result<bool, AppError> {
         let payload_json = serde_json::to_string(result)
             .map_err(|e| AppError::Internal(format!("failed to serialize profile: {e}")))?;
+        let new_bytes = payload_json.len() as u64;
+        if self.limits.max_profile_rows == 0 || new_bytes > self.limits.max_profile_bytes {
+            return Ok(false);
+        }
 
         // Strict lock ordering across CacheStore: always acquire `conn` before `fence`.
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -400,8 +435,64 @@ impl CacheStore {
             }
         }
 
+        let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
         let gen_i64 = i64::try_from(lease.generation).unwrap_or(i64::MAX);
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin profile cache tx: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM profile_cache WHERE scanned_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
+
+        let (mut count, mut bytes): (u64, u64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+                 FROM profile_cache
+                 WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)",
+                params![lease.username_lower, lease.scope_key, lease.options_key],
+                |r| {
+                    Ok((
+                        u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    ))
+                },
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to inspect profile cache usage: {e}"))
+            })?;
+
+        let max_rows = self.limits.max_profile_rows as u64;
+        while count >= max_rows || bytes.saturating_add(new_bytes) > self.limits.max_profile_bytes {
+            let victim: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+                     FROM profile_cache
+                     WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)
+                     ORDER BY scanned_at ASC, generation ASC
+                     LIMIT 1",
+                    params![lease.username_lower, lease.scope_key, lease.options_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to select profile eviction victim: {e}"))
+                })?;
+            let Some((victim_rowid, victim_bytes)) = victim else {
+                break;
+            };
+            tx.execute(
+                "DELETE FROM profile_cache WHERE rowid = ?1",
+                params![victim_rowid],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to evict profile cache row: {e}")))?;
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+        }
+
+        tx.execute(
             "INSERT INTO profile_cache (username_lower, scope, options_key, payload_json, scanned_at, generation)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(username_lower, scope, options_key)
@@ -418,6 +509,9 @@ impl CacheStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to save profile cache: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit profile cache tx: {e}")))?;
 
         if let Some(entry) = fence.entries.get_mut(&key) {
             entry
@@ -488,9 +582,13 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to serialize repo languages: {e}")))?;
         let techs_json = serde_json::to_string(&scan.technologies)
             .map_err(|e| AppError::Internal(format!("failed to serialize repo techs: {e}")))?;
+        let new_bytes = (langs_json.len() + techs_json.len()) as u64;
+        if self.limits.max_repo_rows == 0 || new_bytes > self.limits.max_repo_bytes {
+            return Ok(false);
+        }
 
         // Strict lock ordering across CacheStore: always acquire `conn` before `fence`.
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -506,8 +604,63 @@ impl CacheStore {
         {
             return Ok(false);
         }
+        drop(fence);
 
-        conn.execute(
+        let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin repo cache tx: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM repo_cache WHERE scanned_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to prune expired repos: {e}")))?;
+
+        let (mut count, mut bytes): (u64, u64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))), 0)
+                 FROM repo_cache
+                 WHERE NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)",
+                params![lease.username_lower, repo_key, lease.scope_key, cache_ref],
+                |r| {
+                    Ok((
+                        u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    ))
+                },
+            )
+            .map_err(|e| AppError::Internal(format!("failed to inspect repo cache usage: {e}")))?;
+
+        let max_rows = self.limits.max_repo_rows as u64;
+        while count >= max_rows || bytes.saturating_add(new_bytes) > self.limits.max_repo_bytes {
+            let victim: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
+                     FROM repo_cache
+                     WHERE NOT (owner_lower = ?1 AND repo_lower = ?2 AND visibility_scope = ?3 AND cache_ref = ?4)
+                     ORDER BY scanned_at ASC
+                     LIMIT 1",
+                    params![lease.username_lower, repo_key, lease.scope_key, cache_ref],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to select repo eviction victim: {e}"))
+                })?;
+            let Some((victim_rowid, victim_bytes)) = victim else {
+                break;
+            };
+            tx.execute(
+                "DELETE FROM repo_cache WHERE rowid = ?1",
+                params![victim_rowid],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to evict repo cache row: {e}")))?;
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+        }
+
+        tx.execute(
             "INSERT INTO repo_cache (owner_lower, repo_lower, visibility_scope, cache_ref, languages_json, technologies_json, scanned_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(owner_lower, repo_lower, visibility_scope, cache_ref)
@@ -525,6 +678,9 @@ impl CacheStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to save repo cache: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit repo cache tx: {e}")))?;
 
         Ok(true)
     }
@@ -582,7 +738,7 @@ impl CacheStore {
         })
     }
 
-    /// Removes expired profile and repo cache snapshots so stale entries do not accumulate on disk.
+    /// Removes expired profile and repo cache snapshots and reclaims free pages / WAL space.
     pub fn purge_expired_cache(&self, now_secs: i64) -> Result<(usize, usize), AppError> {
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
         let conn = self
@@ -601,6 +757,8 @@ impl CacheStore {
                 params![cutoff],
             )
             .map_err(|e| AppError::Internal(format!("failed to purge expired repos: {e}")))?;
+        conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|e| AppError::Internal(format!("failed to reclaim SQLite free pages: {e}")))?;
         Ok((profiles, repos))
     }
 
@@ -831,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_generation_fences_same_ms_scans_and_handles_clock_rollback() {
+    fn ordered_generation_prevents_stale_overwrite_without_failed_refresh_veto() {
         let store = CacheStore::open(":memory:", 3600).unwrap();
         let opts = ScanOptions {
             include_private: false,
@@ -840,9 +998,9 @@ mod tests {
             limit: 30,
         };
 
-        // Scan A (non-refresh) and Scan B (refresh) start in the exact same millisecond.
-        let lease_a = store.begin_scan("alice", &CacheScope::Public, opts, false);
-        let lease_b = store.begin_scan("alice", &CacheScope::Public, opts, true);
+        // 1. Scan A (gen 1) and Scan B (gen 2) start in the exact same millisecond.
+        let lease_a = store.begin_scan("alice", &CacheScope::Public, opts);
+        let lease_b = store.begin_scan("alice", &CacheScope::Public, opts);
         assert!(lease_b.generation() > lease_a.generation());
 
         let mut stale = sample_result("alice", "public");
@@ -850,16 +1008,15 @@ mod tests {
         let mut fresh = sample_result("alice", "public");
         fresh.technologies = BTreeMap::from([("fresh-tech".to_string(), 1)]);
 
-        // Older scan A MUST be fenced from publishing once refresh B started.
-        assert!(
-            !store
-                .set_profile_with_lease(&lease_a, &stale, 5_000)
-                .unwrap()
-        );
-        // Refresh B retains permission to publish even if the wall clock rolls backward.
+        // When newer scan B publishes first (even if clock rolls backward), older scan A is fenced.
         assert!(
             store
                 .set_profile_with_lease(&lease_b, &fresh, 4_000)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_profile_with_lease(&lease_a, &stale, 5_000)
                 .unwrap()
         );
 
@@ -869,10 +1026,66 @@ mod tests {
             .unwrap();
         assert!(stored.technologies.contains_key("fresh-tech"));
 
-        // Dropping both leases immediately retires the in-memory fence entry.
         drop(lease_a);
         drop(lease_b);
         assert_eq!(store.active_fence_entries(), 0);
+
+        // 2. If a newer rescan C starts and FAILS (drops without publishing), an earlier healthy
+        // scan D MUST NOT be vetoed from publishing its completed snapshot.
+        let lease_d = store.begin_scan("bob", &CacheScope::Public, opts);
+        let lease_c_failed = store.begin_scan("bob", &CacheScope::Public, opts);
+        drop(lease_c_failed);
+        assert!(
+            store
+                .set_profile_with_lease(&lease_d, &sample_result("bob", "public"), 4_000)
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_profile("bob", &CacheScope::Public, opts, 4_010)
+                .unwrap()
+                .is_some()
+        );
+        drop(lease_d);
+        assert_eq!(store.active_fence_entries(), 0);
+    }
+
+    #[test]
+    fn latest_public_profile_ignores_expired_higher_generation_variant() {
+        let store = CacheStore::open(":memory:", 60).unwrap();
+        let opts_a = ScanOptions {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+        let opts_b = ScanOptions {
+            include_private: false,
+            include_forks: true,
+            include_archived: false,
+            limit: 30,
+        };
+
+        // Variant A (gen 1) finishes at t=200; Variant B (gen 2) finishes at t=100.
+        let lease_a = store.begin_scan("alice", &CacheScope::Public, opts_a);
+        let lease_b = store.begin_scan("alice", &CacheScope::Public, opts_b);
+
+        let mut res_a = sample_result("alice", "public");
+        res_a.technologies = BTreeMap::from([("valid-a".to_string(), 1)]);
+        let mut res_b = sample_result("alice", "public");
+        res_b.technologies = BTreeMap::from([("expired-b".to_string(), 1)]);
+
+        store.set_profile_with_lease(&lease_a, &res_a, 200).unwrap();
+        store.set_profile_with_lease(&lease_b, &res_b, 100).unwrap();
+        drop(lease_a);
+        drop(lease_b);
+
+        // At t=210 (TTL=60, cutoff=150), Variant B is expired while Variant A is still valid.
+        let latest = store
+            .get_latest_public_profile("alice", 210)
+            .unwrap()
+            .expect("valid lower-generation variant A must be returned");
+        assert!(latest.technologies.contains_key("valid-a"));
     }
 
     #[test]
@@ -891,7 +1104,7 @@ mod tests {
         assert_eq!(store.active_fence_entries(), 0);
 
         // Start an in-flight public scan, then trigger owner withdrawal mid-flight.
-        let older_lease = store.begin_scan("alice", &CacheScope::Public, opts, false);
+        let older_lease = store.begin_scan("alice", &CacheScope::Public, opts);
         assert_eq!(store.active_fence_entries(), 1);
 
         store.invalidate_public_profiles("alice").unwrap();
@@ -924,7 +1137,7 @@ mod tests {
         );
 
         // A newer scan started AFTER withdrawal publishes cleanly.
-        let newer_lease = store.begin_scan("alice", &CacheScope::Public, opts, false);
+        let newer_lease = store.begin_scan("alice", &CacheScope::Public, opts);
         assert!(
             store
                 .set_profile_with_lease(&newer_lease, &sample_result("alice", "public"), 900)
@@ -943,6 +1156,119 @@ mod tests {
     }
 
     #[test]
+    fn enforces_hard_cache_budget_so_cache_churn_cannot_starve_sessions() {
+        let limits = CacheLimits {
+            max_profile_rows: 2,
+            max_profile_bytes: 2048,
+            max_repo_rows: 2,
+            max_repo_bytes: 512,
+        };
+        let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
+        let opts = ScanOptions {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+
+        // Insert 4 distinct profiles: budget caps profile_cache at 2 rows (evicting oldest u1, u2).
+        for (idx, user) in ["u1", "u2", "u3", "u4"].iter().enumerate() {
+            let lease = store.begin_scan(user, &CacheScope::Public, opts);
+            assert!(
+                store
+                    .set_profile_with_lease(
+                        &lease,
+                        &sample_result(user, "public"),
+                        100 + idx as i64
+                    )
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .set_repo_with_lease(
+                        &lease,
+                        "repo",
+                        "sha",
+                        &CachedRepoScan {
+                            languages: BTreeMap::from([("Rust".to_string(), 100)]),
+                            technologies: vec!["axum".to_string()],
+                        },
+                        100 + idx as i64,
+                    )
+                    .unwrap()
+            );
+        }
+
+        assert!(
+            store
+                .get_profile("u1", &CacheScope::Public, opts, 110)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_profile("u2", &CacheScope::Public, opts, 110)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_profile("u3", &CacheScope::Public, opts, 110)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_profile("u4", &CacheScope::Public, opts, 110)
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(
+            store
+                .get_repo("u1", "repo", &CacheScope::Public, "sha", 110)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_repo("u4", "repo", &CacheScope::Public, "sha", 110)
+                .unwrap()
+                .is_some()
+        );
+
+        // Single payload exceeding max_profile_bytes is rejected cleanly without evicting cache.
+        let mut huge = sample_result("huge", "public");
+        huge.profile.bio = Some("x".repeat(3000));
+        let huge_lease = store.begin_scan("huge", &CacheScope::Public, opts);
+        assert!(
+            !store
+                .set_profile_with_lease(&huge_lease, &huge, 120)
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_profile("u3", &CacheScope::Public, opts, 125)
+                .unwrap()
+                .is_some()
+        );
+
+        // Session lifecycle remains completely functional under full cache budget saturation.
+        let sess = StoredSession {
+            session_id: "budget_sess".to_string(),
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            access_token: "gho_ok".to_string(),
+            expires_at: 5000,
+        };
+        store.save_session(&sess, 125).unwrap();
+        assert!(store.get_session("budget_sess", 125).unwrap().is_some());
+        store.delete_session("budget_sess").unwrap();
+        assert!(store.get_session("budget_sess", 125).unwrap().is_none());
+    }
+
+    #[test]
     fn purge_expired_cache_removes_old_profiles_and_repos() {
         let store = CacheStore::open(":memory:", 60).unwrap();
         let opts = ScanOptions {
@@ -951,7 +1277,7 @@ mod tests {
             include_archived: false,
             limit: 30,
         };
-        let lease = store.begin_scan("alice", &CacheScope::Public, opts, false);
+        let lease = store.begin_scan("alice", &CacheScope::Public, opts);
         store
             .set_profile_with_lease(&lease, &sample_result("alice", "public"), 100)
             .unwrap();

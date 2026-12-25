@@ -31,10 +31,7 @@ impl ScanContext {
             return self.run_demo_scan(options, &tx).await;
         }
 
-        let lease = Arc::new(
-            self.cache
-                .begin_scan(username, &scope, options, bypass_repo_cache),
-        );
+        let lease = Arc::new(self.cache.begin_scan(username, &scope, options));
 
         let is_self_private = matches!(scope, CacheScope::PrivateOwner(_));
         let _ = tx

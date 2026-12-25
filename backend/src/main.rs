@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use stackscan_server::cache::CacheStore;
@@ -34,15 +34,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.cache_ttl_secs,
     )?);
     let startup_now = chrono::Utc::now().timestamp();
-    if let Ok(purged) = cache.purge_expired_sessions(startup_now)
-        && purged > 0
-    {
-        info!(purged, "Purged expired sessions on startup");
+    match cache.purge_expired_sessions(startup_now) {
+        Ok(purged) if purged > 0 => info!(purged, "Purged expired sessions on startup"),
+        Ok(_) => {}
+        Err(err) => warn!(error = %err, "Failed to purge expired sessions on startup"),
     }
-    if let Ok((profiles, repos)) = cache.purge_expired_cache(startup_now)
-        && (profiles > 0 || repos > 0)
-    {
-        info!(profiles, repos, "Purged expired cache snapshots on startup");
+    match cache.purge_expired_cache(startup_now) {
+        Ok((profiles, repos)) if profiles > 0 || repos > 0 => {
+            info!(profiles, repos, "Purged expired cache snapshots on startup");
+        }
+        Ok(_) => {}
+        Err(err) => warn!(error = %err, "Failed to purge expired cache snapshots on startup"),
     }
 
     let cleanup_cache = Arc::clone(&cache);
@@ -52,8 +54,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             interval.tick().await;
             let now = chrono::Utc::now().timestamp();
-            let _ = cleanup_cache.purge_expired_sessions(now);
-            let _ = cleanup_cache.purge_expired_cache(now);
+            if let Err(err) = cleanup_cache.purge_expired_sessions(now) {
+                warn!(error = %err, "Hourly expired session purge failed");
+            }
+            if let Err(err) = cleanup_cache.purge_expired_cache(now) {
+                warn!(error = %err, "Hourly expired cache purge failed");
+            }
         }
     });
 

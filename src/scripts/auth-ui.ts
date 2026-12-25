@@ -2,6 +2,7 @@ export interface AuthUser {
   login: string;
   avatar_url: string;
   has_private_scope: boolean;
+  can_invalidate_public_cache?: boolean;
 }
 
 export interface AuthMeResponse {

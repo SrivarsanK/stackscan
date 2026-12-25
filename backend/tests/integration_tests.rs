@@ -1737,6 +1737,7 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
     assert_eq!(me_json["authenticated"], true);
     assert_eq!(me_json["token_auth_enabled"], true);
     assert_eq!(me_json["user"]["has_private_scope"], false);
+    assert_eq!(me_json["user"]["can_invalidate_public_cache"], false);
 
     let rl_resp = app
         .clone()
@@ -1964,11 +1965,9 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
 
     let saved_now = chrono::Utc::now().timestamp();
     let saved_exp = saved_now + 3600;
-    let saved_lease = bad_upstream_state.cache.begin_pat_attempt();
     bad_upstream_state
         .cache
         .save_pat_session(
-            &saved_lease,
             &stackscan_server::models::StoredSession {
                 session_id: "saved_pat_sess".to_string(),
                 login: "octocat".to_string(),
@@ -1980,7 +1979,6 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
             saved_now,
         )
         .unwrap();
-    drop(saved_lease);
     let saved_cookie = format!(
         "stackscan_session={}",
         stackscan_server::session::sign_session_token(

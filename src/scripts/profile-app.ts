@@ -381,7 +381,7 @@ export function initProfilePage(): void {
       auth:
         | {
             authenticated: boolean;
-            user: { login: string } | null;
+            user: { login: string; can_invalidate_public_cache?: boolean } | null;
           }
         | undefined
     ): void => {
@@ -390,6 +390,7 @@ export function initProfilePage(): void {
         data.demo ||
         !auth?.authenticated ||
         !auth.user ||
+        auth.user.can_invalidate_public_cache !== true ||
         auth.user.login.toLowerCase() !== data.profile.login.toLowerCase()
       ) {
         return;

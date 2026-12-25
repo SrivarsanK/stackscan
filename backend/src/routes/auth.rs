@@ -128,8 +128,10 @@ pub async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let session = state.resolve_session(&headers)?;
-    let user = session.as_ref().map(PublicSessionUser::from);
+    let session = state.resolve_session_with_kind(&headers)?;
+    let user = session
+        .as_ref()
+        .map(|(sess, is_pat)| PublicSessionUser::from_session(sess, *is_pat));
     let body = Json(json!({
         "authenticated": user.is_some(),
         "oauth_enabled": state.config.oauth_enabled(),
@@ -360,7 +362,6 @@ pub async fn connect_token(
         ));
     }
 
-    let attempt_lease = state.cache.begin_pat_attempt();
     let user_info = state.github.get_authenticated_user(token).await?;
     if user_info.has_disallowed_pat_scopes() {
         return Err(AppError::BadRequest(
@@ -382,14 +383,7 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    if !state
-        .cache
-        .save_pat_session(&attempt_lease, &stored, now_secs)?
-    {
-        return Err(AppError::BadRequest(
-            "A newer sign-in or logout completed for this account. Please retry.".to_string(),
-        ));
-    }
+    state.cache.save_pat_session(&stored, now_secs)?;
 
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let session_cookie = build_set_cookie(
@@ -399,7 +393,7 @@ pub async fn connect_token(
         secure,
     );
 
-    let public_user = PublicSessionUser::from(&stored);
+    let public_user = PublicSessionUser::from_session(&stored, true);
     let mut response = (
         StatusCode::OK,
         Json(json!({

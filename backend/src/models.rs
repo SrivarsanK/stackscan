@@ -112,15 +112,24 @@ pub struct PublicSessionUser {
     pub login: String,
     pub avatar_url: String,
     pub has_private_scope: bool,
+    pub can_invalidate_public_cache: bool,
+}
+
+impl PublicSessionUser {
+    #[must_use]
+    pub fn from_session(s: &StoredSession, is_pat_session: bool) -> Self {
+        Self {
+            login: s.login.clone(),
+            avatar_url: s.avatar_url.clone(),
+            has_private_scope: s.has_private_scope && !is_pat_session,
+            can_invalidate_public_cache: !is_pat_session,
+        }
+    }
 }
 
 impl From<&StoredSession> for PublicSessionUser {
     fn from(s: &StoredSession) -> Self {
-        Self {
-            login: s.login.clone(),
-            avatar_url: s.avatar_url.clone(),
-            has_private_scope: s.has_private_scope,
-        }
+        Self::from_session(s, false)
     }
 }
 

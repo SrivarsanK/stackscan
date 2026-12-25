@@ -581,6 +581,12 @@ async fn scan_single_repo(
             return degraded_repo;
         }
         Err(err) => {
+            if let Err(AppError::RateLimited { reset, .. }) = &tree_res {
+                budget.mark_rate_limited(*reset);
+                let mut degraded_repo = metadata_only_repo_scan(repo, None);
+                degraded_repo.error = Some(err.public_message());
+                return degraded_repo;
+            }
             return ScannedRepo {
                 name: repo.name.clone(),
                 html_url: repo.html_url.clone(),

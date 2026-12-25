@@ -97,7 +97,7 @@ pub fn detect_technologies_from_metadata(language: Option<&str>, topics: &[Strin
 }
 
 /// Merges normalized technology slugs recognized from GitHub repository topics.
-pub fn detect_from_topics(topics: &[String], techs: &mut BTreeSet<String>) {
+fn detect_from_topics(topics: &[String], techs: &mut BTreeSet<String>) {
     for raw in topics {
         let normalized = raw.trim().to_ascii_lowercase();
         let mapped = match normalized.as_str() {

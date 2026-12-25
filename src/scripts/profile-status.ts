@@ -136,13 +136,27 @@ export function renderProfileErrorCard(
         retryBtn.addEventListener('click', () => window.location.reload());
         errorActions.appendChild(retryBtn);
 
-        renderAuthActionGroup(errorActions, {
-          returnTo: returnPath,
-          primaryLabel: 'Switch GitHub Token',
-          reason:
-            'Your current session hit a GitHub API rate limit. Wait for reset or connect another read-only token.',
-          autoReloadWithRefresh: true,
+        const switchBtn = el('button', 'btn btn-secondary', 'Sign out & Switch Account');
+        switchBtn.type = 'button';
+        switchBtn.addEventListener('click', async () => {
+          switchBtn.disabled = true;
+          switchBtn.textContent = 'Signing out...';
+          try {
+            const logoutRes = await fetch('/api/auth/logout', {
+              method: 'POST',
+              credentials: 'same-origin',
+            });
+            if (logoutRes.ok) {
+              window.location.reload();
+              return;
+            }
+          } catch {
+            // Fall through to retry state
+          }
+          switchBtn.disabled = false;
+          switchBtn.textContent = 'Retry Sign out';
         });
+        errorActions.appendChild(switchBtn);
       } else {
         renderAuthActionGroup(errorActions, {
           returnTo: returnPath,

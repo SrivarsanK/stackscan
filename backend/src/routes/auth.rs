@@ -42,6 +42,81 @@ pub struct ConnectTokenRequest {
 const MIN_PAT_LEN: usize = 10;
 const MAX_PAT_LEN: usize = 512;
 
+fn is_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn is_plaintext_non_loopback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
+    else {
+        return false;
+    };
+    !is_loopback_host(rest)
+}
+
+fn token_transport_is_secure(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    // Reject explicit plaintext non-loopback Origin/Referer even when COOKIE_SECURE=true
+    // so an operator accidentally exposing HTTP alongside HTTPS never accepts cleartext PATs.
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_plaintext_non_loopback_url)
+        || headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_plaintext_non_loopback_url)
+    {
+        return false;
+    }
+
+    if peer_ip.is_some_and(|p| state.config.is_trusted_proxy_peer(p))
+        && let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        && let Some(first) = proto.split(',').next()
+        && !first.trim().eq_ignore_ascii_case("https")
+    {
+        let host_is_loopback = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_loopback_host);
+        if !host_is_loopback {
+            return false;
+        }
+    }
+
+    if state.config.cookie_secure_for(headers, peer_ip) {
+        return true;
+    }
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(is_loopback_host);
+    is_loopback_host(&state.config.public_base_url) && host_ok
+}
+
 fn validate_pat_format(raw: &str) -> Result<&str, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -284,7 +359,22 @@ pub async fn connect_token(
         return Ok(rate_limited_response(retry_after));
     }
 
+    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
+    if !token_transport_is_secure(&state, &headers, peer_ip) {
+        return Err(AppError::BadRequest(
+            "Connecting a GitHub token requires HTTPS (cleartext HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
+
     validate_same_origin_post(&headers, &state.config.public_base_url)?;
+    if state.resolve_session(&headers)?.is_some() {
+        return Err(AppError::BadRequest(
+            "You are already signed in. Please log out first before connecting another GitHub token."
+                .to_string(),
+        ));
+    }
+
     let token = validate_pat_format(&payload.token)?;
 
     let user_info = state.github.get_authenticated_user(token).await?;
@@ -308,11 +398,8 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    // Preserve any existing browser session row until explicit Logout so an interrupted response
-    // before Set-Cookie delivery never invalidates a working session (matching OAuth callback).
     state.cache.save_session(&stored, now_secs)?;
 
-    let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let session_cookie = build_set_cookie(
         SESSION_COOKIE_NAME,

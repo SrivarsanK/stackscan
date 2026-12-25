@@ -7,8 +7,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::cache::{CacheScope, CacheStore, CachedRepoScan, ScanLease};
 use crate::detector::{
-    demo_profile_result, detect_from_topics, detect_technologies,
-    detect_technologies_from_metadata, select_manifest_paths,
+    demo_profile_result, detect_technologies, detect_technologies_from_metadata,
+    select_manifest_paths,
 };
 use crate::error::AppError;
 use crate::github::GitHubClient;
@@ -365,7 +365,6 @@ async fn scan_single_repo(
         && let Ok(Some(cached)) =
             cache.get_repo(owner, &repo.name, scope, cache_ref, Utc::now().timestamp())
     {
-        let technologies = merge_topic_technologies(&cached.technologies, &repo.topics);
         return ScannedRepo {
             name: repo.name.clone(),
             html_url: repo.html_url.clone(),
@@ -374,7 +373,7 @@ async fn scan_single_repo(
             stargazers_count: repo.stargazers_count,
             updated_at: repo.updated_at.clone(),
             languages: cached.languages,
-            technologies,
+            technologies: cached.technologies,
             error: None,
         };
     }
@@ -473,10 +472,10 @@ async fn scan_single_repo(
         }
     }
 
-    let file_technologies = detect_technologies(&tree_paths, &manifests, &languages);
+    // Full scans strictly report technologies detected from repository tree, manifests, and
+    // measured languages (topics are used only in rate-limit degraded metadata fallback).
+    let technologies = detect_technologies(&tree_paths, &manifests, &languages);
 
-    // Cache only file/manifest/language-derived technologies (keyed by pushed_at), then merge
-    // live GitHub topics on return so topic edits without a git push never serve stale tags.
     if fetch_error.is_none() && !repo_degraded {
         let store_ts = Utc::now().timestamp();
         let _ = cache.set_repo_with_lease(
@@ -485,13 +484,11 @@ async fn scan_single_repo(
             cache_ref,
             &CachedRepoScan {
                 languages: languages.clone(),
-                technologies: file_technologies.clone(),
+                technologies: technologies.clone(),
             },
             store_ts,
         );
     }
-
-    let technologies = merge_topic_technologies(&file_technologies, &repo.topics);
 
     ScannedRepo {
         name: repo.name.clone(),
@@ -504,12 +501,6 @@ async fn scan_single_repo(
         technologies,
         error: fetch_error,
     }
-}
-
-fn merge_topic_technologies(base_technologies: &[String], topics: &[String]) -> Vec<String> {
-    let mut tech_set: BTreeSet<String> = base_technologies.iter().cloned().collect();
-    detect_from_topics(topics, &mut tech_set);
-    tech_set.into_iter().collect()
 }
 
 fn metadata_only_repo_scan(

@@ -137,23 +137,22 @@ impl ReqwestGitHubClient {
         token.or(self.fallback_pat.as_deref())
     }
 
-    fn store_anon_rate_limit(&self, sample: GitHubRateLimit) {
+    fn store_anon_rate_limit(&self, sample: GitHubRateLimit) -> GitHubRateLimit {
         let mut slot = self
             .anon_rate_limit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Within a known reset window, GitHub core remaining never increases; keep the lower
         // sample without refreshing its timestamp so late responses never overstate quota.
-        let keep_lower_same_window = matches!(
-            *slot,
-            Some((_, prev))
-                if sample.reset > 0
-                    && prev.reset == sample.reset
-                    && prev.remaining < sample.remaining
-        );
-        if !keep_lower_same_window {
-            *slot = Some((Instant::now(), sample));
+        if let Some((_, prev)) = *slot
+            && sample.reset > 0
+            && prev.reset == sample.reset
+            && prev.remaining < sample.remaining
+        {
+            return prev;
         }
+        *slot = Some((Instant::now(), sample));
+        sample
     }
 
     fn record_rate_limit(&self, user_token: Option<&str>, headers: &header::HeaderMap) {
@@ -162,7 +161,7 @@ impl ReqwestGitHubClient {
             return;
         }
         if let Some(rl) = parse_rate_limit_headers(headers) {
-            self.store_anon_rate_limit(rl);
+            let _ = self.store_anon_rate_limit(rl);
         }
     }
 
@@ -664,7 +663,7 @@ impl GitHubClient for ReqwestGitHubClient {
         let core = raw.resources.core;
 
         if token.is_none() {
-            self.store_anon_rate_limit(core);
+            return Ok(self.store_anon_rate_limit(core));
         }
 
         Ok(core)
@@ -890,11 +889,12 @@ mod tests {
             remaining: 15,
             reset: future_reset,
         });
-        client.store_anon_rate_limit(GitHubRateLimit {
+        let kept = client.store_anon_rate_limit(GitHubRateLimit {
             limit: 60,
             remaining: 20,
             reset: future_reset,
         });
+        assert_eq!(kept.remaining, 15);
         assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 15);
         // Newer reset window updates cleanly
         client.store_anon_rate_limit(GitHubRateLimit {

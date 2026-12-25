@@ -1781,9 +1781,10 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .unwrap();
     assert_eq!(priv_scan.status(), StatusCode::FORBIDDEN);
 
-    // 4. Issuing a new PAT session mints a distinct CSPRNG session while preserving any
-    //    prior session against interrupted responses until explicit Logout revokes it.
-    let second_resp = app
+    // 4. Reject connecting a second token while an active session cookie is present
+    //    (prevents unrevoked predecessor sessions and interrupted-response lockouts);
+    //    explicit same-origin POST logout revokes the session cleanly, then reconnecting works!
+    let already_signed_in = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1797,32 +1798,8 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         )
         .await
         .unwrap();
-    assert_eq!(second_resp.status(), StatusCode::OK);
-    let session_cookie_2 = extract_cookie_pair(
-        second_resp
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-    );
-    assert_ne!(session_cookie_1, session_cookie_2);
+    assert_eq!(already_signed_in.status(), StatusCode::BAD_REQUEST);
 
-    let new_me = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/auth/me")
-                .header(header::COOKIE, &session_cookie_2)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let new_me_json: Value = serde_json::from_str(&body_text(new_me).await).unwrap();
-    assert_eq!(new_me_json["authenticated"], true);
-
-    // Explicit same-origin POST logout deletes the active PAT session
     let logout_resp = app
         .clone()
         .oneshot(
@@ -1830,7 +1807,7 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
                 .method(Method::POST)
                 .uri("/api/auth/logout")
                 .header("sec-fetch-site", "same-origin")
-                .header(header::COOKIE, &session_cookie_2)
+                .header(header::COOKIE, &session_cookie_1)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1839,10 +1816,11 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
     assert_eq!(logout_resp.status(), StatusCode::OK);
 
     let after_logout = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/auth/me")
-                .header(header::COOKIE, &session_cookie_2)
+                .header(header::COOKIE, &session_cookie_1)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1850,6 +1828,45 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .unwrap();
     let after_logout_json: Value = serde_json::from_str(&body_text(after_logout).await).unwrap();
     assert_eq!(after_logout_json["authenticated"], false);
+
+    // Non-loopback plain HTTP refuses cleartext PAT submission (both plain HTTP deployment and
+    // HTTP Origin sent to an HTTPS-configured deployment)
+    let mut http_cfg = test_config(4, 100);
+    http_cfg.public_base_url = "http://insecure.example.com".to_string();
+    let (http_app, _) = build_test_app(http_cfg, Arc::clone(&mock));
+    let cleartext_rejected = http_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::HOST, "insecure.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(r#"{"token":"ghp_readonly_cleartext_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleartext_rejected.status(), StatusCode::BAD_REQUEST);
+
+    let mut mixed_cfg = test_config(4, 100);
+    mixed_cfg.public_base_url = "https://mixed.example.com".to_string();
+    mixed_cfg.cookie_secure = Some(true);
+    let (mixed_app, _) = build_test_app(mixed_cfg, Arc::clone(&mock));
+    let cleartext_origin_rejected = mixed_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::HOST, "mixed.example.com")
+                .header(header::ORIGIN, "http://mixed.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"ghp_readonly_cleartext_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleartext_origin_rejected.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2128,9 +2145,10 @@ async fn degraded_publication_does_not_block_inflight_full_scan_and_topics_refre
     assert!(!winner.degraded);
     assert_eq!(winner.technologies.get("axum"), Some(&1));
 
-    // 2. Topic changes without pushed_at change are merged live even on repo_cache hits
-    *mock.topics_override.lock().unwrap() = Some(vec!["react".to_string()]);
-    let first = app
+    // 2. Full scans use strictly file/manifest/language evidence (never injecting unverified
+    //    GitHub topics into full scans or canonical badges)
+    *mock.topics_override.lock().unwrap() = Some(vec!["django".to_string()]);
+    let full_topic_scan = app
         .clone()
         .oneshot(
             Request::builder()
@@ -2140,34 +2158,25 @@ async fn degraded_publication_does_not_block_inflight_full_scan_and_topics_refre
         )
         .await
         .unwrap();
-    let _ = body_text(first).await;
+    let _ = body_text(full_topic_scan).await;
 
-    *mock.topics_override.lock().unwrap() = Some(vec!["django".to_string()]);
-    let second = app
+    let full_topic_profile = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/scan?username=topicuser&forks=true")
+                .uri("/api/profile/topicuser")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let _ = body_text(second).await;
-
-    let updated = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/profile/topicuser?forks=true")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let updated_json: Value = serde_json::from_str(&body_text(updated).await).unwrap();
-    assert_eq!(updated_json["technologies"]["django"], 2);
-    assert!(updated_json["technologies"].get("react").is_none());
+    let full_topic_json: Value =
+        serde_json::from_str(&body_text(full_topic_profile).await).unwrap();
+    assert_eq!(full_topic_json["technologies"]["axum"], 2);
+    assert!(
+        full_topic_json["technologies"].get("django").is_none(),
+        "full scans must rely on repository inspection/languages rather than unverified topics"
+    );
 
     // 3. Generic 403 Forbidden (permission denial) is NOT converted into a degraded success
     mock.forbidden_tree_fetch.store(true, Ordering::SeqCst);

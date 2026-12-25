@@ -47,6 +47,8 @@ let authStateVersion = 0;
 let rateLimitRequestSeq = 0;
 let drawerInstanceSeq = 0;
 let tokenSubmissionPending = false;
+let pendingTokenSettlement: Promise<void> | null = null;
+let tokenSubmitAbortController: AbortController | null = null;
 
 function withRefreshParam(relativePath: string): string {
   const parsed = new URL(relativePath, window.location.origin);
@@ -110,6 +112,9 @@ function reloadCurrentWithRefresh(): void {
 }
 
 export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
+  if (window.__stackscanAuth?.authenticated) {
+    return;
+  }
   ensureDrawerWired();
   const backdrop = document.getElementById('token-drawer-backdrop');
   const drawer = document.getElementById('token-drawer');
@@ -180,6 +185,10 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
 
 export function closeTokenDrawer(): void {
   drawerInstanceSeq += 1;
+  if (tokenSubmitAbortController) {
+    tokenSubmitAbortController.abort();
+    tokenSubmitAbortController = null;
+  }
   const backdrop = document.getElementById('token-drawer-backdrop');
   const drawer = document.getElementById('token-drawer');
   const input = document.getElementById('token-drawer-input') as HTMLInputElement | null;
@@ -235,6 +244,9 @@ function renderNavbarAuthSlot(data: AuthMeResponse): void {
       logoutBtn.disabled = true;
       logoutBtn.textContent = 'Signing out...';
       try {
+        if (pendingTokenSettlement) {
+          await pendingTokenSettlement;
+        }
         const logoutRes = await fetch('/api/auth/logout', {
           method: 'POST',
           credentials: 'same-origin',
@@ -465,8 +477,17 @@ function ensureDrawerWired(): void {
       return;
     }
 
+    if (!window.isSecureContext) {
+      errorBox.textContent =
+        'Connecting a GitHub token requires HTTPS (plain HTTP is allowed only on localhost).';
+      errorBox.style.display = 'block';
+      return;
+    }
+
     const submitInstance = drawerInstanceSeq;
     const submitOptions = { ...activeDrawerOptions };
+    const abortController = new AbortController();
+    tokenSubmitAbortController = abortController;
 
     tokenSubmissionPending = true;
     errorBox.textContent = '';
@@ -474,62 +495,73 @@ function ensureDrawerWired(): void {
     submitBtn.disabled = true;
     submitBtn.textContent = 'Validating with GitHub...';
 
-    try {
-      const res = await fetch('/api/auth/token', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
-      });
+    const runSubmit = async (): Promise<void> => {
+      try {
+        const res = await fetch('/api/auth/token', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+          signal: abortController.signal,
+        });
 
-      const body = (await res.json().catch(() => ({}))) as Partial<AuthMeResponse> & {
-        error?: string;
-      };
+        const body = (await res.json().catch(() => ({}))) as Partial<AuthMeResponse> & {
+          error?: string;
+        };
 
-      if (!res.ok || !body.authenticated || !body.user) {
-        if (submitInstance === drawerInstanceSeq) {
+        if (abortController.signal.aborted || submitInstance !== drawerInstanceSeq) {
+          return;
+        }
+
+        if (!res.ok || !body.authenticated || !body.user) {
           errorBox.textContent =
             body.error ??
             'Could not validate this token with GitHub. Check that it is active and public read-only.';
           errorBox.style.display = 'block';
+          return;
         }
-        return;
-      }
 
-      const authData: AuthMeResponse = {
-        authenticated: true,
-        oauth_enabled: Boolean(body.oauth_enabled ?? window.__stackscanAuth?.oauth_enabled),
-        token_auth_enabled: true,
-        user: body.user,
-      };
-      authStateVersion += 1;
-      window.__stackscanAuth = authData;
-      renderNavbarAuthSlot(authData);
-      window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
-      void refreshRateLimit();
+        const authData: AuthMeResponse = {
+          authenticated: true,
+          oauth_enabled: Boolean(body.oauth_enabled ?? window.__stackscanAuth?.oauth_enabled),
+          token_auth_enabled: true,
+          user: body.user,
+        };
+        authStateVersion += 1;
+        window.__stackscanAuth = authData;
+        renderNavbarAuthSlot(authData);
+        window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
+        void refreshRateLimit();
 
-      if (submitInstance !== drawerInstanceSeq) {
-        return;
-      }
+        if (tokenSubmitAbortController === abortController) {
+          tokenSubmitAbortController = null;
+        }
+        input.value = '';
+        closeTokenDrawer();
 
-      input.value = '';
-      closeTokenDrawer();
+        if (submitOptions.onSuccess) {
+          submitOptions.onSuccess(authData);
+        } else if (submitOptions.autoReloadWithRefresh) {
+          reloadCurrentWithRefresh();
+        }
+      } catch {
+        if (!abortController.signal.aborted && submitInstance === drawerInstanceSeq) {
+          errorBox.textContent = 'Network error while connecting token. Please retry.';
+          errorBox.style.display = 'block';
+        }
+      } finally {
+        if (tokenSubmitAbortController === abortController) {
+          tokenSubmitAbortController = null;
+        }
+        tokenSubmissionPending = false;
+        pendingTokenSettlement = null;
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Connect & Unlock 5,000 req/hr';
+      }
+    };
 
-      if (submitOptions.onSuccess) {
-        submitOptions.onSuccess(authData);
-      } else if (submitOptions.autoReloadWithRefresh) {
-        reloadCurrentWithRefresh();
-      }
-    } catch {
-      if (submitInstance === drawerInstanceSeq) {
-        errorBox.textContent = 'Network error while connecting token. Please retry.';
-        errorBox.style.display = 'block';
-      }
-    } finally {
-      tokenSubmissionPending = false;
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Connect & Unlock 5,000 req/hr';
-    }
+    pendingTokenSettlement = runSubmit();
+    await pendingTokenSettlement;
   });
 }
 

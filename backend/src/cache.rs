@@ -190,6 +190,15 @@ impl CacheStore {
                PRIMARY KEY (username_lower, scope, options_key)
              );
 
+             CREATE TABLE IF NOT EXISTS degraded_profile_cache (
+               username_lower TEXT NOT NULL,
+               scope TEXT NOT NULL,
+               options_key TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               scanned_at INTEGER NOT NULL,
+               PRIMARY KEY (username_lower, scope, options_key)
+             );
+
              CREATE TABLE IF NOT EXISTS repo_cache (
                owner_lower TEXT NOT NULL,
                repo_lower TEXT NOT NULL,
@@ -213,6 +222,8 @@ impl CacheStore {
              DROP TABLE IF EXISTS profile_invalidations;
 
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_degraded_profile_cache_scanned_at
+               ON degraded_profile_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_public_scanned_at
                ON repo_cache(scanned_at) WHERE visibility_scope = 'public';
@@ -267,6 +278,7 @@ impl CacheStore {
         // combined ceiling and maximize free headroom before any legacy auto_vacuum rebuild.
         let now_secs = Utc::now().timestamp();
         let cutoff = now_secs.saturating_sub(ttl_secs as i64);
+        let degraded_cutoff = now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(ttl_secs as i64));
         {
             let tx = conn.transaction().map_err(|e| {
                 AppError::Internal(format!("failed to begin startup rebalance tx: {e}"))
@@ -284,6 +296,15 @@ impl CacheStore {
             )
             .map_err(|e| {
                 AppError::Internal(format!("failed to prune expired startup profiles: {e}"))
+            })?;
+            tx.execute(
+                "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
+                params![degraded_cutoff],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!(
+                    "failed to prune expired startup degraded profiles: {e}"
+                ))
             })?;
             tx.execute(
                 "DELETE FROM repo_cache WHERE scanned_at < ?1",
@@ -414,6 +435,17 @@ impl CacheStore {
         options: ScanOptions,
         now_secs: i64,
     ) -> Result<Option<ProfileScanResult>, AppError> {
+        self.get_profile_inner(username, scope, options, now_secs, true)
+    }
+
+    fn get_profile_inner(
+        &self,
+        username: &str,
+        scope: &CacheScope,
+        options: ScanOptions,
+        now_secs: i64,
+        allow_degraded: bool,
+    ) -> Result<Option<ProfileScanResult>, AppError> {
         let conn = self
             .conn
             .lock()
@@ -432,50 +464,64 @@ impl CacheStore {
             .optional()
             .map_err(|e| AppError::Internal(format!("profile cache query failed: {e}")))?;
 
-        let Some((payload_json, scanned_at)) = row else {
+        if let Some((payload_json, scanned_at)) = row {
+            if now_secs.saturating_sub(scanned_at) <= self.ttl_secs as i64 {
+                let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
+                    .map_err(|e| AppError::Internal(format!("corrupt cached profile json: {e}")))?;
+                return Ok(Some(parsed));
+            }
+            let _ = conn.execute(
+                "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                params![user_key, scope_key, opt_key],
+            );
+        }
+
+        if !allow_degraded {
+            return Ok(None);
+        }
+
+        let degraded_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT payload_json, scanned_at FROM degraded_profile_cache
+                 WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                params![user_key, scope_key, opt_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("degraded profile cache query failed: {e}")))?;
+
+        let Some((payload_json, scanned_at)) = degraded_row else {
             return Ok(None);
         };
 
-        if now_secs.saturating_sub(scanned_at) > self.ttl_secs as i64 {
+        let degraded_ttl = DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64);
+        if now_secs.saturating_sub(scanned_at) > degraded_ttl {
             let _ = conn.execute(
-                "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+                "DELETE FROM degraded_profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
                 params![user_key, scope_key, opt_key],
             );
             return Ok(None);
         }
 
-        let parsed: ProfileScanResult = serde_json::from_str(&payload_json)
-            .map_err(|e| AppError::Internal(format!("corrupt cached profile json: {e}")))?;
-
-        let effective_ttl = if parsed.degraded {
-            DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64)
-        } else {
-            self.ttl_secs as i64
-        };
-        if now_secs.saturating_sub(scanned_at) > effective_ttl {
-            let _ = conn.execute(
-                "DELETE FROM profile_cache WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
-                params![user_key, scope_key, opt_key],
-            );
-            return Ok(None);
-        }
-
+        let parsed: ProfileScanResult = serde_json::from_str(&payload_json).map_err(|e| {
+            AppError::Internal(format!("corrupt cached degraded profile json: {e}"))
+        })?;
         Ok(Some(parsed))
     }
 
-    /// Reads the canonical default public profile snapshot (`forks=false, archived=false, limit=30`)
-    /// used by `/api/badge/{username}.svg`, preventing narrower or filtered anonymous scans from
-    /// silently altering embedded badges.
+    /// Reads the canonical default public full-scan snapshot (`forks=false, archived=false, limit=30`)
+    /// used by `/api/badge/{username}.svg`. Never serves degraded metadata snapshots or filtered variants.
     pub fn get_latest_public_profile(
         &self,
         username: &str,
         now_secs: i64,
     ) -> Result<Option<ProfileScanResult>, AppError> {
-        self.get_profile(
+        self.get_profile_inner(
             username,
             &CacheScope::Public,
             ScanOptions::canonical_badge(),
             now_secs,
+            false,
         )
     }
 
@@ -535,6 +581,8 @@ impl CacheStore {
         }
 
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
+        let degraded_cutoff =
+            now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64));
         let gen_i64 = i64::try_from(lease.generation).unwrap_or(i64::MAX);
         let tx = conn
             .transaction()
@@ -545,28 +593,107 @@ impl CacheStore {
             params![cutoff],
         )
         .map_err(|e| AppError::Internal(format!("failed to prune expired profiles: {e}")))?;
+        tx.execute(
+            "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
+            params![degraded_cutoff],
+        )
+        .map_err(|e| {
+            AppError::Internal(format!("failed to prune expired degraded profiles: {e}"))
+        })?;
 
-        // Never downgrade a fresh full scan with a rate-limit-degraded metadata snapshot.
+        // Degraded metadata snapshots live in their own table (rollback-safe, invisible to public
+        // SVG badges, never downgrading a fresh full scan, and never advancing `variant_min_gen`
+        // so an in-flight full scan can still publish and upgrade the slot).
         if result.degraded {
-            let existing: Option<(String, i64)> = tx
+            let existing_full_ts: Option<i64> = tx
                 .query_row(
-                    "SELECT payload_json, scanned_at FROM profile_cache
+                    "SELECT scanned_at FROM profile_cache
                      WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
                     params![lease.username_lower, lease.scope_key, lease.options_key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .optional()
                 .map_err(|e| {
                     AppError::Internal(format!("failed to inspect existing profile cache: {e}"))
                 })?;
 
-            if let Some((existing_json, existing_ts)) = existing
-                && now_secs.saturating_sub(existing_ts) <= self.ttl_secs as i64
-                && serde_json::from_str::<ProfileScanResult>(&existing_json)
-                    .is_ok_and(|p| !p.degraded)
+            if existing_full_ts
+                .is_some_and(|ts| now_secs.saturating_sub(ts) <= self.ttl_secs as i64)
             {
                 return Ok(false);
             }
+
+            // Cap degraded table within a compact fraction of the profile pool budget.
+            let max_deg_rows = (max_pool_rows / 4).max(1) as u64;
+            let max_deg_bytes = (max_pool_bytes / 4).max(new_bytes);
+            let (mut deg_count, mut deg_bytes): (u64, u64) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+                     FROM degraded_profile_cache
+                     WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)",
+                    params![lease.username_lower, lease.scope_key, lease.options_key],
+                    |r| {
+                        Ok((
+                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        ))
+                    },
+                )
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to inspect degraded profile cache: {e}"))
+                })?;
+
+            while deg_count >= max_deg_rows || deg_bytes.saturating_add(new_bytes) > max_deg_bytes {
+                let victim: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+                         FROM degraded_profile_cache
+                         WHERE NOT (username_lower = ?1 AND scope = ?2 AND options_key = ?3)
+                         ORDER BY scanned_at ASC
+                         LIMIT 1",
+                        params![lease.username_lower, lease.scope_key, lease.options_key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        AppError::Internal(format!(
+                            "failed to select degraded profile eviction victim: {e}"
+                        ))
+                    })?;
+                let Some((victim_rowid, victim_bytes)) = victim else {
+                    break;
+                };
+                tx.execute(
+                    "DELETE FROM degraded_profile_cache WHERE rowid = ?1",
+                    params![victim_rowid],
+                )
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to evict degraded profile row: {e}"))
+                })?;
+                deg_count = deg_count.saturating_sub(1);
+                deg_bytes = deg_bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+            }
+
+            tx.execute(
+                "INSERT INTO degraded_profile_cache (username_lower, scope, options_key, payload_json, scanned_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(username_lower, scope, options_key)
+                 DO UPDATE SET payload_json = excluded.payload_json,
+                               scanned_at = excluded.scanned_at",
+                params![
+                    lease.username_lower,
+                    lease.scope_key,
+                    lease.options_key,
+                    payload_json,
+                    now_secs,
+                ],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to save degraded profile cache: {e}")))?;
+
+            tx.commit().map_err(|e| {
+                AppError::Internal(format!("failed to commit degraded profile cache tx: {e}"))
+            })?;
+            return Ok(true);
         }
 
         let pool_sql = if is_public {
@@ -645,6 +772,15 @@ impl CacheStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to save profile cache: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM degraded_profile_cache
+             WHERE username_lower = ?1 AND scope = ?2 AND options_key = ?3",
+            params![lease.username_lower, lease.scope_key, lease.options_key],
+        )
+        .map_err(|e| {
+            AppError::Internal(format!("failed to clear superseded degraded profile: {e}"))
+        })?;
 
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit profile cache tx: {e}")))?;
@@ -860,6 +996,14 @@ impl CacheStore {
                 params![user_key],
             )
             .map_err(|e| AppError::Internal(format!("failed to invalidate public cache: {e}")))?;
+        let deleted_degraded = tx
+            .execute(
+                "DELETE FROM degraded_profile_cache WHERE username_lower = ?1 AND scope = 'public'",
+                params![user_key],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to invalidate degraded public cache: {e}"))
+            })?;
         let deleted_repos = tx
             .execute(
                 "DELETE FROM repo_cache WHERE owner_lower = ?1 AND visibility_scope = 'public'",
@@ -885,7 +1029,7 @@ impl CacheStore {
         }
 
         Ok(InvalidationCounts {
-            deleted_profiles,
+            deleted_profiles: deleted_profiles + deleted_degraded,
             deleted_repos,
         })
     }
@@ -893,6 +1037,8 @@ impl CacheStore {
     /// Removes expired profile and repo cache snapshots and reclaims free pages / WAL space.
     pub fn purge_expired_cache(&self, now_secs: i64) -> Result<(usize, usize), AppError> {
         let cutoff = now_secs.saturating_sub(self.ttl_secs as i64);
+        let degraded_cutoff =
+            now_secs.saturating_sub(DEGRADED_CACHE_TTL_SECS.min(self.ttl_secs as i64));
         let conn = self
             .conn
             .lock()
@@ -903,6 +1049,14 @@ impl CacheStore {
                 params![cutoff],
             )
             .map_err(|e| AppError::Internal(format!("failed to purge expired profiles: {e}")))?;
+        let degraded = conn
+            .execute(
+                "DELETE FROM degraded_profile_cache WHERE scanned_at < ?1",
+                params![degraded_cutoff],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to purge expired degraded profiles: {e}"))
+            })?;
         let repos = conn
             .execute(
                 "DELETE FROM repo_cache WHERE scanned_at < ?1",
@@ -911,7 +1065,7 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to purge expired repos: {e}")))?;
         conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(|e| AppError::Internal(format!("failed to reclaim SQLite free pages: {e}")))?;
-        Ok((profiles, repos))
+        Ok((profiles + degraded, repos))
     }
 
     /// Removes all expired sessions independently of session lookup so tokens do not linger.
@@ -930,16 +1084,37 @@ impl CacheStore {
     }
 
     pub fn save_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
-        let conn = self
+        self.replace_session(None, session, now_secs)
+    }
+
+    /// Atomically purges expired sessions, deletes an optional prior session ID, and persists
+    /// the replacement session in a single SQLite transaction so a failure preserves the existing session.
+    pub fn replace_session(
+        &self,
+        old_session_id: Option<&str>,
+        session: &StoredSession,
+        now_secs: i64,
+    ) -> Result<(), AppError> {
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin session tx: {e}")))?;
+        tx.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
             params![now_secs],
         )
         .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
-        conn.execute(
+        if let Some(old_id) = old_session_id {
+            tx.execute(
+                "DELETE FROM sessions WHERE session_id = ?1",
+                params![old_id],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to delete previous session: {e}")))?;
+        }
+        tx.execute(
             "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(session_id) DO UPDATE SET
@@ -958,6 +1133,8 @@ impl CacheStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to store session: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit session tx: {e}")))?;
         Ok(())
     }
 

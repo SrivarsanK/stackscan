@@ -157,7 +157,7 @@ pub async fn rate_limit_status(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
-    if let Err(retry_after) = state.api_limiter.check(ip) {
+    if let Err(retry_after) = state.quota_limiter.check(ip) {
         return Ok(rate_limited_response(retry_after));
     }
 
@@ -279,10 +279,15 @@ fn sse_event_from_scan(ev: ScanSseEvent) -> Result<Event, Infallible> {
 }
 
 pub fn rate_limited_response(retry_after_secs: u64) -> Response {
-    let mut resp = AppError::RateLimited(format!(
-        "Rate limit exceeded. Retry after {retry_after_secs} seconds."
-    ))
-    .into_response();
+    let mut resp = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "error": format!("Rate limit exceeded. Retry after {retry_after_secs} seconds."),
+            "code": "local_rate_limited",
+            "retry_after": retry_after_secs,
+        })),
+    )
+        .into_response();
     if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
         resp.headers_mut().insert(header::RETRY_AFTER, val);
     }

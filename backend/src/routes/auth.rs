@@ -49,9 +49,15 @@ fn validate_pat_format(raw: &str) -> Result<&str, AppError> {
             "Please paste a GitHub Personal Access Token.".to_string(),
         ));
     }
-    if !(trimmed.starts_with("github_pat_") || trimmed.starts_with("ghp_")) {
+    if trimmed.starts_with("github_pat_") {
         return Err(AppError::BadRequest(
-            "Only GitHub Personal Access Tokens starting with 'github_pat_' or 'ghp_' are accepted."
+            "Fine-grained tokens (github_pat_) do not expose verifiable read-only scope headers via GitHub's API. Please create a zero-scope classic Personal Access Token (ghp_) so StackScan can verify read-only public access server-side."
+                .to_string(),
+        ));
+    }
+    if !trimmed.starts_with("ghp_") {
+        return Err(AppError::BadRequest(
+            "Only classic read-only GitHub Personal Access Tokens starting with 'ghp_' are accepted."
                 .to_string(),
         ));
     }
@@ -226,6 +232,10 @@ pub async fn callback(
 
     let session_id = random_hex_32()?;
     let expires_at = now_secs + SESSION_TTL_SECS;
+    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
+
+    let old_session_id = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .and_then(|raw| verify_session_token(&state.config.session_secret, &raw, now_secs));
 
     let stored = StoredSession {
         session_id: session_id.clone(),
@@ -235,9 +245,10 @@ pub async fn callback(
         access_token: token_exchange.access_token,
         expires_at,
     };
-    state.cache.save_session(&stored, now_secs)?;
+    state
+        .cache
+        .replace_session(old_session_id.as_deref(), &stored, now_secs)?;
 
-    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
     let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
 
@@ -264,9 +275,9 @@ pub async fn callback(
     Ok(response)
 }
 
-/// Validates a user-supplied read-only GitHub PAT via `GET /user` and creates a standard
-/// signed HttpOnly server-side session cookie without ever storing tokens in browser storage
-/// or echoing the token back in any response.
+/// Validates a user-supplied read-only classic GitHub PAT (`ghp_`) via `GET /user` and
+/// authoritative `X-OAuth-Scopes` headers, then atomically creates a signed HttpOnly
+/// server-side session cookie without storing tokens in browser storage or echoing them back.
 pub async fn connect_token(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -274,7 +285,7 @@ pub async fn connect_token(
     Json(payload): Json<ConnectTokenRequest>,
 ) -> Result<Response, AppError> {
     let ip = state.client_ip(connect_info.as_ref().map(|e| &e.0), &headers);
-    if let Err(retry_after) = state.scan_limiter.check(ip) {
+    if let Err(retry_after) = state.auth_limiter.check(ip) {
         return Ok(rate_limited_response(retry_after));
     }
 
@@ -284,30 +295,19 @@ pub async fn connect_token(
     let user_info = state.github.get_authenticated_user(token).await?;
     if user_info.has_disallowed_pat_scopes() {
         return Err(AppError::BadRequest(
-            "Token has private or write scopes. For security, please connect a read-only public token (no scopes selected for classic tokens, or Public Repositories read-only for fine-grained tokens)."
-                .to_string(),
-        ));
-    }
-
-    if token.starts_with("github_pat_")
-        && state.github.token_can_access_private_repos(token).await?
-    {
-        return Err(AppError::BadRequest(
-            "This fine-grained token has access to private repositories. Please create a token limited to Public Repositories (read-only)."
+            "Token has private, write, or unverifiable scopes. For security, please connect a classic GitHub Personal Access Token (ghp_) with no scopes selected (or strictly read:user)."
                 .to_string(),
         ));
     }
 
     let now_secs = Utc::now().timestamp();
-    if let Some(raw_cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME)
-        && let Some(old_session_id) =
-            verify_session_token(&state.config.session_secret, &raw_cookie, now_secs)
-    {
-        state.cache.delete_session(&old_session_id)?;
-    }
+    let old_session_id = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .and_then(|raw| verify_session_token(&state.config.session_secret, &raw, now_secs));
 
+    // Generate and sign replacement before mutating SQLite so failures keep any existing session intact.
     let session_id = random_hex_32()?;
     let expires_at = now_secs + SESSION_TTL_SECS;
+    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
 
     let stored = StoredSession {
         session_id: session_id.clone(),
@@ -317,9 +317,10 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    state.cache.save_session(&stored, now_secs)?;
+    state
+        .cache
+        .replace_session(old_session_id.as_deref(), &stored, now_secs)?;
 
-    let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
     let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let session_cookie = build_set_cookie(

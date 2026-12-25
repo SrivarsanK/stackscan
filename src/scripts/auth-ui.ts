@@ -43,6 +43,28 @@ declare global {
 let activeDrawerOptions: TokenDrawerOptions = {};
 let previouslyFocusedElement: HTMLElement | null = null;
 let drawerInitialized = false;
+let authStateVersion = 0;
+
+function withRefreshParam(relativePath: string): string {
+  const parsed = new URL(relativePath, window.location.origin);
+  parsed.searchParams.set('refresh', 'true');
+  return `${parsed.pathname}${parsed.search}`;
+}
+
+function setBackgroundInert(inert: boolean): void {
+  const nav = document.querySelector('.navbar') as HTMLElement | null;
+  const content = document.querySelector('.page-content') as HTMLElement | null;
+  if (nav) nav.inert = inert;
+  if (content) content.inert = inert;
+}
+
+function getDrawerFocusables(drawer: HTMLElement): HTMLElement[] {
+  const selector =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(drawer.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => el.offsetParent !== null && !el.closest('[style*="display: none"]')
+  );
+}
 
 export function getAuthState(): AuthMeResponse | undefined {
   return window.__stackscanAuth;
@@ -134,8 +156,10 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
 
   backdrop.classList.add('open');
   drawer.classList.add('open');
+  drawer.inert = false;
   backdrop.setAttribute('aria-hidden', 'false');
   drawer.setAttribute('aria-hidden', 'false');
+  setBackgroundInert(true);
   document.body.style.overflow = 'hidden';
 
   window.setTimeout(() => {
@@ -154,11 +178,13 @@ export function closeTokenDrawer(): void {
   }
   if (drawer) {
     drawer.classList.remove('open');
+    drawer.inert = true;
     drawer.setAttribute('aria-hidden', 'true');
   }
   if (input) {
     input.value = '';
   }
+  setBackgroundInert(false);
   document.body.style.overflow = '';
   previouslyFocusedElement?.focus();
   previouslyFocusedElement = null;
@@ -320,7 +346,10 @@ export function renderAuthActionGroup(
 
   if (oauthEnabled) {
     const oauthLink = document.createElement('a');
-    oauthLink.href = `/api/auth/login?return_to=${encodeURIComponent(opts.returnTo)}`;
+    const returnTo = opts.autoReloadWithRefresh
+      ? withRefreshParam(opts.returnTo)
+      : opts.returnTo;
+    oauthLink.href = `/api/auth/login?return_to=${encodeURIComponent(returnTo)}`;
     oauthLink.className = 'btn btn-primary';
     oauthLink.append(
       createGithubMarkSvg(),
@@ -374,8 +403,29 @@ function ensureDrawerWired(): void {
 
   document.addEventListener('keydown', (e) => {
     const drawer = document.getElementById('token-drawer');
-    if (e.key === 'Escape' && drawer?.classList.contains('open')) {
+    if (!drawer?.classList.contains('open')) return;
+    if (e.key === 'Escape') {
       closeTokenDrawer();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = getDrawerFocusables(drawer);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (!active || active === first || !drawer.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !drawer.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
@@ -430,6 +480,7 @@ function ensureDrawerWired(): void {
         token_auth_enabled: true,
         user: body.user,
       };
+      authStateVersion += 1;
       window.__stackscanAuth = authData;
       renderNavbarAuthSlot(authData);
       window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
@@ -503,13 +554,14 @@ export function initNavbarAuth(): void {
     }
   });
 
+  const hydrateVersion = authStateVersion;
   void (async () => {
     try {
       const res = await fetch('/api/auth/me', {
         credentials: 'same-origin',
         cache: 'no-store',
       });
-      if (res.ok) {
+      if (res.ok && hydrateVersion === authStateVersion) {
         const data = (await res.json()) as AuthMeResponse;
         window.__stackscanAuth = data;
         renderNavbarAuthSlot(data);

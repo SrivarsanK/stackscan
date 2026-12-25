@@ -365,6 +365,7 @@ async fn scan_single_repo(
         && let Ok(Some(cached)) =
             cache.get_repo(owner, &repo.name, scope, cache_ref, Utc::now().timestamp())
     {
+        let technologies = merge_topic_technologies(&cached.technologies, &repo.topics);
         return ScannedRepo {
             name: repo.name.clone(),
             html_url: repo.html_url.clone(),
@@ -373,7 +374,7 @@ async fn scan_single_repo(
             stargazers_count: repo.stargazers_count,
             updated_at: repo.updated_at.clone(),
             languages: cached.languages,
-            technologies: cached.technologies,
+            technologies,
             error: None,
         };
     }
@@ -464,13 +465,10 @@ async fn scan_single_repo(
         }
     }
 
-    let mut tech_set: BTreeSet<String> = detect_technologies(&tree_paths, &manifests, &languages)
-        .into_iter()
-        .collect();
-    detect_from_topics(&repo.topics, &mut tech_set);
-    let technologies: Vec<String> = tech_set.into_iter().collect();
+    let file_technologies = detect_technologies(&tree_paths, &manifests, &languages);
 
-    // Only persist to repo cache when tree and all manifest fetches completed cleanly without degradation.
+    // Cache only file/manifest/language-derived technologies (keyed by pushed_at), then merge
+    // live GitHub topics on return so topic edits without a git push never serve stale tags.
     if fetch_error.is_none() && !repo_degraded {
         let store_ts = Utc::now().timestamp();
         let _ = cache.set_repo_with_lease(
@@ -479,11 +477,13 @@ async fn scan_single_repo(
             cache_ref,
             &CachedRepoScan {
                 languages: languages.clone(),
-                technologies: technologies.clone(),
+                technologies: file_technologies.clone(),
             },
             store_ts,
         );
     }
+
+    let technologies = merge_topic_technologies(&file_technologies, &repo.topics);
 
     ScannedRepo {
         name: repo.name.clone(),
@@ -498,16 +498,20 @@ async fn scan_single_repo(
     }
 }
 
+fn merge_topic_technologies(base_technologies: &[String], topics: &[String]) -> Vec<String> {
+    let mut tech_set: BTreeSet<String> = base_technologies.iter().cloned().collect();
+    detect_from_topics(topics, &mut tech_set);
+    tech_set.into_iter().collect()
+}
+
 fn metadata_only_repo_scan(
     repo: &GitHubRepoSummary,
     fetched_languages: Option<BTreeMap<String, u64>>,
 ) -> ScannedRepo {
-    let mut languages = fetched_languages.unwrap_or_default();
-    if languages.is_empty()
-        && let Some(primary) = repo.language.as_deref()
-    {
-        languages.insert(primary.to_string(), 1);
-    }
+    // Never invent synthetic byte counts for unmeasured repositories; keep `languages` strictly
+    // measured GitHub byte totals while preserving primary-language presence via `repo.language`
+    // and normalized technology slugs.
+    let languages = fetched_languages.unwrap_or_default();
 
     let mut tech_set: BTreeSet<String> =
         detect_technologies_from_metadata(repo.language.as_deref(), &repo.topics)

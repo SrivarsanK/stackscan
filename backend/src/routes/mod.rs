@@ -34,6 +34,8 @@ pub struct AppState {
     pub github: Arc<dyn GitHubClient>,
     pub api_limiter: Arc<IpRateLimiter>,
     pub scan_limiter: Arc<IpRateLimiter>,
+    pub quota_limiter: Arc<IpRateLimiter>,
+    pub auth_limiter: Arc<IpRateLimiter>,
 }
 
 impl AppState {
@@ -51,12 +53,22 @@ impl AppState {
             config.scan_rate_limit_per_min,
             Duration::from_secs(60),
         ));
+        let quota_limiter = Arc::new(IpRateLimiter::new(
+            config.rate_limit_per_min,
+            Duration::from_secs(60),
+        ));
+        let auth_limiter = Arc::new(IpRateLimiter::new(
+            config.scan_rate_limit_per_min,
+            Duration::from_secs(60),
+        ));
         Arc::new(Self {
             config,
             cache,
             github,
             api_limiter,
             scan_limiter,
+            quota_limiter,
+            auth_limiter,
         })
     }
 

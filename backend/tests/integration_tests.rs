@@ -36,11 +36,13 @@ struct MockGitHub {
     oauth_login: String,
     oauth_has_private_scope: bool,
     fail_tree_fetch: AtomicBool,
+    forbidden_tree_fetch: AtomicBool,
     rate_limit_tree_fetch: AtomicBool,
     rate_limit_profile_fetch: AtomicBool,
     unknown_user: AtomicBool,
     anon_rate_limit_remaining: AtomicU32,
     tree_fetch_calls: AtomicUsize,
+    topics_override: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 impl MockGitHub {
@@ -54,11 +56,13 @@ impl MockGitHub {
             oauth_login: "alice".to_string(),
             oauth_has_private_scope: true,
             fail_tree_fetch: AtomicBool::new(false),
+            forbidden_tree_fetch: AtomicBool::new(false),
             rate_limit_tree_fetch: AtomicBool::new(false),
             rate_limit_profile_fetch: AtomicBool::new(false),
             unknown_user: AtomicBool::new(false),
             anon_rate_limit_remaining: AtomicU32::new(4950),
             tree_fetch_calls: AtomicUsize::new(0),
+            topics_override: std::sync::Mutex::new(None),
         }
     }
 }
@@ -109,6 +113,12 @@ impl GitHubClient for MockGitHub {
             } else {
                 format!("public-repo-{i}")
             };
+            let topics = self
+                .topics_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| vec!["docker".to_string(), "tailwindcss".to_string()]);
             repos.push(GitHubRepoSummary {
                 full_name: format!("{username}/{name}"),
                 name,
@@ -121,7 +131,7 @@ impl GitHubClient for MockGitHub {
                 stargazers_count: (i as u64) * 3,
                 html_url: format!("https://github.com/{username}/repo-{i}"),
                 language: Some("Rust".to_string()),
-                topics: vec!["docker".to_string(), "tailwindcss".to_string()],
+                topics,
             });
         }
         Ok(repos)
@@ -150,6 +160,11 @@ impl GitHubClient for MockGitHub {
         _token: Option<&str>,
     ) -> Result<Vec<String>, AppError> {
         self.tree_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.forbidden_tree_fetch.load(Ordering::SeqCst) {
+            return Err(AppError::Forbidden(
+                "GitHub API denied access (403) while fetching repo tree.".to_string(),
+            ));
+        }
         if self.rate_limit_tree_fetch.load(Ordering::SeqCst) {
             return Err(AppError::RateLimited(
                 "GitHub API rate limit reached.".to_string(),
@@ -210,7 +225,7 @@ impl GitHubClient for MockGitHub {
                 login: self.oauth_login.clone(),
                 avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
                 has_private_scope: true,
-                scopes: vec!["repo".to_string()],
+                scopes: Some(vec!["repo".to_string()]),
             });
         }
         if access_token.starts_with("ghp_write") {
@@ -218,7 +233,7 @@ impl GitHubClient for MockGitHub {
                 login: self.oauth_login.clone(),
                 avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
                 has_private_scope: false,
-                scopes: vec!["public_repo".to_string()],
+                scopes: Some(vec!["public_repo".to_string()]),
             });
         }
         if access_token.starts_with("ghp_follow") {
@@ -226,29 +241,34 @@ impl GitHubClient for MockGitHub {
                 login: self.oauth_login.clone(),
                 avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
                 has_private_scope: false,
-                scopes: vec!["read:user".to_string(), "user:follow".to_string()],
+                scopes: Some(vec!["read:user".to_string(), "user:follow".to_string()]),
             });
         }
-        if access_token.starts_with("ghp_readonly")
-            || access_token.starts_with("github_pat_readonly")
-            || access_token.starts_with("github_pat_private")
-        {
+        if access_token.starts_with("ghp_missing_scopes") {
             return Ok(OAuthUserInfo {
                 login: self.oauth_login.clone(),
                 avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
                 has_private_scope: false,
-                scopes: vec![],
+                scopes: None,
+            });
+        }
+        if access_token.starts_with("ghp_readonly") {
+            return Ok(OAuthUserInfo {
+                login: self.oauth_login.clone(),
+                avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
+                has_private_scope: false,
+                scopes: Some(vec![]),
             });
         }
         Ok(OAuthUserInfo {
             login: self.oauth_login.clone(),
             avatar_url: "https://avatars.githubusercontent.com/u/42?v=4".to_string(),
             has_private_scope: self.oauth_has_private_scope,
-            scopes: if self.oauth_has_private_scope {
+            scopes: Some(if self.oauth_has_private_scope {
                 vec!["read:user".to_string(), "repo".to_string()]
             } else {
                 vec!["read:user".to_string()]
-            },
+            }),
         })
     }
 
@@ -268,10 +288,6 @@ impl GitHubClient for MockGitHub {
                 reset,
             })
         }
-    }
-
-    async fn token_can_access_private_repos(&self, access_token: &str) -> Result<bool, AppError> {
-        Ok(access_token.contains("private"))
     }
 }
 
@@ -1557,16 +1573,18 @@ async fn token_auth_rejects_csrf_bad_format_invalid_and_elevated_tokens() {
         .unwrap();
     assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
 
-    // Disallowed prefixes, malformed tokens, and elevated/private/write scopes -> 400
+    // Disallowed prefixes, unverifiable fine-grained tokens, malformed tokens, missing scope headers,
+    // and elevated/private/write scopes -> 400
     for bad_token in [
         "",
         "gho_cli_write_token_must_be_rejected",
+        "github_pat_unverifiable_scopes_123456",
         "ghp_short",
         "ghp_has spaces inside 12345",
         "ghp_repo_scope_123456",
         "ghp_write_scope_123456",
         "ghp_follow_scope_123456",
-        "github_pat_private_access_123456",
+        "ghp_missing_scopes_header_123456",
     ] {
         let resp = app
             .clone()
@@ -1655,8 +1673,8 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         )
         .unwrap();
 
-    // 1. Connect valid read-only fine-grained PAT
-    let raw_pat = "github_pat_readonly_valid_1234567890";
+    // 1. Connect valid zero-scope classic read-only PAT
+    let raw_pat = "ghp_readonly_valid_1234567890abcdef";
     let connect_resp = app
         .clone()
         .oneshot(
@@ -1862,7 +1880,8 @@ async fn graceful_rate_limit_fallback_uses_metadata_and_never_downgrades_full_ca
         "tree fetches must be skipped when rate limit headroom is below threshold"
     );
 
-    // 3. Degraded metadata snapshot is cached reliably so repeated hits cost zero GitHub calls
+    // 3. Degraded metadata snapshot is cached reliably without synthetic byte counts
+    //    and never populates the canonical public SVG badge slot!
     let cached_degraded = app
         .clone()
         .oneshot(
@@ -1877,10 +1896,31 @@ async fn graceful_rate_limit_fallback_uses_metadata_and_never_downgrades_full_ca
     let deg_json: Value = serde_json::from_str(&body_text(cached_degraded).await).unwrap();
     assert_eq!(deg_json["degraded"], true);
     assert!(deg_json["notice"].as_str().is_some());
-    assert_eq!(deg_json["languages"]["Rust"], 4);
+    assert!(
+        deg_json["languages"].as_object().unwrap().is_empty(),
+        "metadata fallback must not inject synthetic 1-byte entries into languages"
+    );
+    assert_eq!(deg_json["repos"][0]["language"], "Rust");
     assert_eq!(deg_json["technologies"]["docker"], 4);
     assert_eq!(deg_json["technologies"]["tailwindcss"], 4);
     assert_eq!(deg_json["technologies"]["rust"], 4);
+
+    let badge_during_degraded = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/badge/octocat.svg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(badge_during_degraded.status(), StatusCode::OK);
+    let badge_svg = body_text(badge_during_degraded).await;
+    assert!(
+        !badge_svg.contains("TAILWINDCSS"),
+        "degraded metadata snapshot must not populate canonical public SVG badge"
+    );
 
     // 4. Once rate limit recovers (or user signs in), refresh upgrades cache to full manifest scan
     mock.anon_rate_limit_remaining.store(4950, Ordering::SeqCst);
@@ -1998,4 +2038,257 @@ async fn mid_scan_rate_limit_degrades_gracefully_and_profile_rate_limit_emits_ty
     let err_sse = body_text(hard_limited).await;
     assert!(err_sse.contains("event: error"));
     assert!(err_sse.contains(r#""code":"rate_limited""#));
+}
+
+#[tokio::test]
+async fn degraded_publication_does_not_block_inflight_full_scan_and_topics_refresh_on_cache_hit() {
+    let mock = Arc::new(MockGitHub::new(2, 0));
+    let (app, state) = build_test_app(test_config(2, 100), Arc::clone(&mock));
+
+    // 1. Publication order invariant: full scan A starts (gen 1), degraded scan B starts (gen 2)
+    //    and publishes first; A finishes second and MUST upgrade the cached snapshot to full!
+    let opts = ScanOptions::canonical_badge();
+    let now = Utc::now().timestamp();
+    let lease_full_a = state
+        .cache
+        .begin_scan("raceuser", &CacheScope::Public, opts);
+    let lease_deg_b = state
+        .cache
+        .begin_scan("raceuser", &CacheScope::Public, opts);
+
+    let base_profile = GitHubProfile {
+        login: "raceuser".to_string(),
+        name: Some("Race User".to_string()),
+        avatar_url: String::new(),
+        bio: None,
+        public_repos: 1,
+        html_url: "https://github.com/raceuser".to_string(),
+    };
+    let degraded_res = ProfileScanResult {
+        profile: base_profile.clone(),
+        languages: BTreeMap::new(),
+        technologies: BTreeMap::from([("rust".to_string(), 1)]),
+        repos: vec![],
+        scanned_at: now * 1000,
+        scope: "public".to_string(),
+        demo: false,
+        degraded: true,
+        notice: Some("degraded".to_string()),
+    };
+    let full_res = ProfileScanResult {
+        profile: base_profile,
+        languages: BTreeMap::from([("Rust".to_string(), 50_000)]),
+        technologies: BTreeMap::from([("axum".to_string(), 1), ("rust".to_string(), 1)]),
+        repos: vec![],
+        scanned_at: now * 1000,
+        scope: "public".to_string(),
+        demo: false,
+        degraded: false,
+        notice: None,
+    };
+
+    assert!(
+        state
+            .cache
+            .set_profile_with_lease(&lease_deg_b, &degraded_res, now)
+            .unwrap()
+    );
+    assert!(
+        state
+            .cache
+            .set_profile_with_lease(&lease_full_a, &full_res, now)
+            .unwrap(),
+        "in-flight full scan must still publish after a newer degraded scan"
+    );
+    drop(lease_deg_b);
+    drop(lease_full_a);
+
+    let winner = state
+        .cache
+        .get_profile("raceuser", &CacheScope::Public, opts, now)
+        .unwrap()
+        .unwrap();
+    assert!(!winner.degraded);
+    assert_eq!(winner.technologies.get("axum"), Some(&1));
+
+    // 2. Topic changes without pushed_at change are merged live even on repo_cache hits
+    *mock.topics_override.lock().unwrap() = Some(vec!["react".to_string()]);
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=topicuser")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = body_text(first).await;
+
+    *mock.topics_override.lock().unwrap() = Some(vec!["django".to_string()]);
+    let second = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=topicuser&forks=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = body_text(second).await;
+
+    let updated = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/topicuser?forks=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let updated_json: Value = serde_json::from_str(&body_text(updated).await).unwrap();
+    assert_eq!(updated_json["technologies"]["django"], 2);
+    assert!(updated_json["technologies"].get("react").is_none());
+
+    // 3. Generic 403 Forbidden (permission denial) is NOT converted into a degraded success
+    mock.forbidden_tree_fetch.store(true, Ordering::SeqCst);
+    let perm_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=permuser")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = body_text(perm_scan).await;
+
+    let cached_perm = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/permuser")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_perm.status(),
+        StatusCode::NOT_FOUND,
+        "permission 403 must not be cached as a degraded quota snapshot"
+    );
+}
+
+#[tokio::test]
+async fn isolated_quota_and_auth_limiters_do_not_starve_invalidation_or_token_login() {
+    let mock = Arc::new(MockGitHub::new(1, 0));
+    let (app, state) = build_test_app(test_config(2, 2), Arc::clone(&mock));
+
+    // Exhaust /api/rate-limit (quota_limiter = 2)
+    for _ in 0..2 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/rate-limit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let limited_quota = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rate-limit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited_quota.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Owner cache withdrawal (api_limiter) MUST still succeed even when quota_limiter is exhausted!
+    let exp = Utc::now().timestamp() + 3600;
+    state
+        .cache
+        .save_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "alice_iso_sess".to_string(),
+                login: "alice".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: false,
+                access_token: "ghp_readonly_iso_12345".to_string(),
+                expires_at: exp,
+            },
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let alice_cookie =
+        sign_session_token(&state.config.session_secret, "alice_iso_sess", exp).unwrap();
+    let inv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/profile/alice/invalidate")
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={alice_cookie}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inv.status(), StatusCode::OK);
+
+    // Exhaust /api/scan (scan_limiter = 2), then verify POST /api/auth/token (auth_limiter) still works!
+    for _ in 0..2 {
+        let s = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?username=demo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.status(), StatusCode::OK);
+        let _ = body_text(s).await;
+    }
+    let blocked_scan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=demo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_scan.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let token_login = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(
+                    r#"{"token":"ghp_readonly_after_scan_limit_123"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(token_login.status(), StatusCode::OK);
 }

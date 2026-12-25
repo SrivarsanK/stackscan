@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::AppError;
+use crate::github::{is_loopback_url_host, is_secure_github_api_base};
 use crate::models::{PublicSessionUser, StoredSession};
 use crate::routes::AppState;
 use crate::routes::scan::rate_limited_response;
@@ -42,24 +43,6 @@ pub struct ConnectTokenRequest {
 const MIN_PAT_LEN: usize = 10;
 const MAX_PAT_LEN: usize = 512;
 
-fn is_loopback_host(raw: &str) -> bool {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(&trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
-}
-
 fn is_plaintext_non_loopback_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some(rest) = trimmed
@@ -69,24 +52,7 @@ fn is_plaintext_non_loopback_url(raw: &str) -> bool {
     else {
         return false;
     };
-    !is_loopback_host(rest)
-}
-
-fn github_api_transport_is_secure(api_base: &str) -> bool {
-    let trimmed = api_base.trim();
-    if trimmed
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        return true;
-    }
-    if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    {
-        return is_loopback_host(trimmed);
-    }
-    false
+    !is_loopback_url_host(rest)
 }
 
 fn token_transport_is_secure(
@@ -124,8 +90,8 @@ fn token_transport_is_secure(
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .is_none_or(is_loopback_host);
-    peer_is_loopback && is_loopback_host(&state.config.public_base_url) && host_ok
+        .is_none_or(is_loopback_url_host);
+    peer_is_loopback && is_loopback_url_host(&state.config.public_base_url) && host_ok
 }
 
 fn validate_pat_format(raw: &str) -> Result<&str, AppError> {
@@ -387,13 +353,14 @@ pub async fn connect_token(
     }
 
     let token = validate_pat_format(&payload.token)?;
-    if !github_api_transport_is_secure(&state.config.github_api_base) {
+    if !is_secure_github_api_base(&state.config.github_api_base) {
         return Err(AppError::ServiceUnavailable(
             "GitHub API upstream must use HTTPS before transmitting personal access tokens (plain HTTP is permitted only on localhost)."
                 .to_string(),
         ));
     }
 
+    let attempt_seq = state.cache.next_pat_attempt_seq();
     let user_info = state.github.get_authenticated_user(token).await?;
     if user_info.has_disallowed_pat_scopes() {
         return Err(AppError::BadRequest(
@@ -415,7 +382,14 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    state.cache.save_pat_session(&stored, now_secs)?;
+    if !state
+        .cache
+        .save_pat_session(&stored, now_secs, attempt_seq)?
+    {
+        return Err(AppError::BadRequest(
+            "A newer sign-in completed for this account. Please retry.".to_string(),
+        ));
+    }
 
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let session_cookie = build_set_cookie(

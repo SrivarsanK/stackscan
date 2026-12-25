@@ -110,6 +110,45 @@ pub struct ReqwestGitHubClient {
     anon_rate_limit: Mutex<Option<(Instant, GitHubRateLimit)>>,
 }
 
+#[must_use]
+pub fn is_loopback_url_host(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Returns true only when `api_base` uses HTTPS or loopback plain HTTP (for local test mocks),
+/// preventing bearer tokens from ever traversing a non-loopback cleartext HTTP upstream hop.
+#[must_use]
+pub fn is_secure_github_api_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return true;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return is_loopback_url_host(trimmed);
+    }
+    false
+}
+
 impl ReqwestGitHubClient {
     pub fn new(
         api_base: String,
@@ -182,7 +221,21 @@ impl ReqwestGitHubClient {
         }
     }
 
-    fn api_get(&self, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+    fn ensure_secure_bearer_transport(&self) -> Result<(), AppError> {
+        if !is_secure_github_api_base(&self.api_base) {
+            return Err(AppError::ServiceUnavailable(
+                "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn api_get(
+        &self,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, AppError> {
         let url = format!("{}{}", self.api_base, path);
         let mut req = self
             .http
@@ -190,9 +243,10 @@ impl ReqwestGitHubClient {
             .header(header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = self.effective_token(token) {
+            self.ensure_secure_bearer_transport()?;
             req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
         }
-        req
+        Ok(req)
     }
 }
 
@@ -320,7 +374,7 @@ impl GitHubClient for ReqwestGitHubClient {
     ) -> Result<GitHubProfile, AppError> {
         let encoded = urlencoding::encode(username);
         let resp = self
-            .api_get(&format!("/users/{encoded}"), token)
+            .api_get(&format!("/users/{encoded}"), token)?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("GitHub profile request failed: {e}")))?;
@@ -355,7 +409,7 @@ impl GitHubClient for ReqwestGitHubClient {
             };
 
             let resp = self
-                .api_get(&path, token)
+                .api_get(&path, token)?
                 .send()
                 .await
                 .map_err(|e| AppError::Upstream(format!("GitHub repos request failed: {e}")))?;
@@ -412,7 +466,7 @@ impl GitHubClient for ReqwestGitHubClient {
         let owner_enc = urlencoding::encode(owner);
         let repo_enc = urlencoding::encode(repo);
         let resp = self
-            .api_get(&format!("/repos/{owner_enc}/{repo_enc}/languages"), token)
+            .api_get(&format!("/repos/{owner_enc}/{repo_enc}/languages"), token)?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("languages request failed: {e}")))?;
@@ -446,7 +500,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .api_get(
                 &format!("/repos/{owner_enc}/{repo_enc}/git/trees/{ref_enc}?recursive=1"),
                 token,
-            )
+            )?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("git tree request failed: {e}")))?;
@@ -501,6 +555,7 @@ impl GitHubClient for ReqwestGitHubClient {
             .header(header::ACCEPT, "application/vnd.github.raw+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = self.effective_token(token) {
+            self.ensure_secure_bearer_transport()?;
             req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
         }
 
@@ -596,6 +651,7 @@ impl GitHubClient for ReqwestGitHubClient {
     }
 
     async fn get_authenticated_user(&self, access_token: &str) -> Result<OAuthUserInfo, AppError> {
+        self.ensure_secure_bearer_transport()?;
         let resp = self
             .http
             .get(format!("{}/user", self.api_base))
@@ -647,7 +703,7 @@ impl GitHubClient for ReqwestGitHubClient {
         }
 
         let resp = self
-            .api_get("/rate_limit", token)
+            .api_get("/rate_limit", token)?
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("GitHub rate limit request failed: {e}")))?;
@@ -903,5 +959,35 @@ mod tests {
             reset: future_reset + 3600,
         });
         assert_eq!(client.cached_anon_rate_limit().unwrap().remaining, 60);
+    }
+
+    #[tokio::test]
+    async fn refuses_sending_bearer_tokens_to_non_loopback_http_api_base() {
+        let insecure = ReqwestGitHubClient::new(
+            "http://api.insecure.example".to_string(),
+            "https://github.com".to_string(),
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            insecure.get_authenticated_user("ghp_saved_token").await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            insecure.get_rate_limit(Some("ghp_saved_token")).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            insecure
+                .get_user_profile("octocat", Some("ghp_saved_token"))
+                .await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(is_secure_github_api_base("https://api.github.com"));
+        assert!(is_secure_github_api_base("http://127.0.0.1:9999"));
+        assert!(is_secure_github_api_base("http://localhost:9999"));
+        assert!(!is_secure_github_api_base("http://localhost@evil.example"));
+        assert!(!is_secure_github_api_base("http://api.insecure.example"));
     }
 }

@@ -25,6 +25,7 @@ use crate::error::AppError;
 use crate::github::GitHubClient;
 use crate::models::StoredSession;
 use crate::rate_limit::IpRateLimiter;
+use crate::scanner::QuotaCoordinator;
 use crate::session::{SESSION_COOKIE_NAME, extract_cookie, verify_session_token};
 use crate::validation::validate_username;
 
@@ -36,6 +37,7 @@ pub struct AppState {
     pub scan_limiter: Arc<IpRateLimiter>,
     pub quota_limiter: Arc<IpRateLimiter>,
     pub auth_limiter: Arc<IpRateLimiter>,
+    pub quota_coordinator: Arc<QuotaCoordinator>,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ impl AppState {
             config.scan_rate_limit_per_min,
             Duration::from_secs(60),
         ));
+        let quota_coordinator = Arc::new(QuotaCoordinator::default());
         Arc::new(Self {
             config,
             cache,
@@ -69,6 +72,7 @@ impl AppState {
             scan_limiter,
             quota_limiter,
             auth_limiter,
+            quota_coordinator,
         })
     }
 

@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::cache::CacheScope;
 use crate::detector::demo_profile_result;
 use crate::error::AppError;
+use crate::github::is_secure_github_api_base;
 use crate::models::{ScanOptions, ScanSseEvent};
 use crate::routes::AppState;
 use crate::scanner::ScanContext;
@@ -167,6 +168,15 @@ pub async fn rate_limit_status(
         .filter(|s| !s.has_private_scope)
         .map(|s| s.access_token.as_str());
 
+    if (session_public_token.is_some() || state.config.github_pat.is_some())
+        && !is_secure_github_api_base(&state.config.github_api_base)
+    {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
+
     let source = if session_public_token.is_some() {
         "user_session"
     } else if state.config.github_pat.is_some() {
@@ -217,10 +227,19 @@ pub async fn scan_sse(
     // Enforce authorization synchronously before opening SSE stream.
     let (scope, token) =
         state.authorize_scan_scope(&username, options.include_private, &headers)?;
+    if (token.is_some() || state.config.github_pat.is_some())
+        && !is_secure_github_api_base(&state.config.github_api_base)
+    {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub API upstream must use HTTPS before transmitting bearer tokens (plain HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
 
     let (tx, rx) = mpsc::channel::<ScanSseEvent>(64);
     let cache = Arc::clone(&state.cache);
     let github = Arc::clone(&state.github);
+    let quota_coordinator = Arc::clone(&state.quota_coordinator);
     let max_concurrency = state.config.max_concurrency;
     let refresh = query.refresh;
 
@@ -241,6 +260,7 @@ pub async fn scan_sse(
         let ctx = ScanContext {
             github,
             cache,
+            quota_coordinator,
             max_concurrency,
         };
         if let Err(err) = ctx

@@ -1922,11 +1922,15 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
     let valid_xfp_resp = proxy_app.oneshot(valid_xfp_req).await.unwrap();
     assert_eq!(valid_xfp_resp.status(), StatusCode::OK);
 
-    // Non-loopback plaintext HTTP GITHUB_API_BASE override is rejected BEFORE transmitting PAT.
+    // Non-loopback plaintext HTTP GITHUB_API_BASE override is rejected BEFORE transmitting
+    // either a new PAT or an already-saved PAT session across /api/auth/token, /api/rate-limit,
+    // and /api/scan.
     let mut bad_upstream_cfg = test_config(4, 100);
     bad_upstream_cfg.github_api_base = "http://api.insecure.example".to_string();
-    let (bad_upstream_app, _) = build_test_app(bad_upstream_cfg, Arc::clone(&mock));
+    let (bad_upstream_app, bad_upstream_state) =
+        build_test_app(bad_upstream_cfg, Arc::clone(&mock));
     let bad_upstream_resp = bad_upstream_app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1940,6 +1944,57 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .await
         .unwrap();
     assert_eq!(bad_upstream_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let saved_now = chrono::Utc::now().timestamp();
+    let saved_exp = saved_now + 3600;
+    let saved_seq = bad_upstream_state.cache.next_pat_attempt_seq();
+    bad_upstream_state
+        .cache
+        .save_pat_session(
+            &stackscan_server::models::StoredSession {
+                session_id: "saved_pat_sess".to_string(),
+                login: "octocat".to_string(),
+                avatar_url: String::new(),
+                has_private_scope: false,
+                access_token: "ghp_saved_readonly_12345".to_string(),
+                expires_at: saved_exp,
+            },
+            saved_now,
+            saved_seq,
+        )
+        .unwrap();
+    let saved_cookie = format!(
+        "stackscan_session={}",
+        stackscan_server::session::sign_session_token(
+            &bad_upstream_state.config.session_secret,
+            "saved_pat_sess",
+            saved_exp
+        )
+        .unwrap()
+    );
+    let saved_rl = bad_upstream_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rate-limit")
+                .header(header::COOKIE, &saved_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_rl.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let saved_scan = bad_upstream_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=octocat")
+                .header(header::COOKIE, &saved_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_scan.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

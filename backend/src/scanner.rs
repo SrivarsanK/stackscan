@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::cache::{CacheScope, CacheStore, CachedRepoScan, ScanLease};
@@ -12,31 +13,136 @@ use crate::detector::{
 };
 use crate::error::AppError;
 use crate::github::GitHubClient;
-use crate::models::{GitHubRepoSummary, ProfileScanResult, ScanOptions, ScanSseEvent, ScannedRepo};
+use crate::models::{
+    GitHubRateLimit, GitHubRepoSummary, ProfileScanResult, ScanOptions, ScanSseEvent, ScannedRepo,
+};
 
 /// Minimum remaining GitHub core API calls kept in reserve before switching uncached
 /// repositories to zero-cost metadata mode (primary language + repository topics).
 pub const RATE_LIMIT_DEGRADE_THRESHOLD: u32 = 12;
 const CALLS_FOR_LANG_AND_TREE: u32 = 2;
 
-/// Coordinates GitHub core rate-limit headroom across concurrent repository scan tasks.
-struct ScanBudget {
-    remaining: AtomicU32,
-    threshold: u32,
-    degraded: AtomicBool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CredentialKey {
+    Anonymous,
+    TokenHash([u8; 32]),
 }
 
-impl ScanBudget {
-    fn new(initial_remaining: u32, threshold: u32) -> Self {
-        Self {
-            remaining: AtomicU32::new(initial_remaining),
+impl CredentialKey {
+    fn from_token(token: Option<&str>) -> Self {
+        match token {
+            Some(tok) => {
+                let digest = Sha256::digest(tok.as_bytes());
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&digest);
+                Self::TokenHash(hash)
+            }
+            None => Self::Anonymous,
+        }
+    }
+}
+
+struct SharedCredentialQuota {
+    active_scans: usize,
+    remaining: u32,
+    in_flight_reserved: u32,
+    reset: i64,
+    initialized: bool,
+}
+
+/// Process-wide per-credential quota coordinator so overlapping scans sharing the same
+/// anonymous/PAT/OAuth credential reserve against one shared budget without breaching headroom.
+#[derive(Default)]
+pub struct QuotaCoordinator {
+    buckets: Mutex<HashMap<CredentialKey, SharedCredentialQuota>>,
+}
+
+impl QuotaCoordinator {
+    fn begin_scan(
+        self: &Arc<Self>,
+        token: Option<&str>,
+        sample: Option<GitHubRateLimit>,
+        threshold: u32,
+    ) -> SharedScanBudget {
+        let key = CredentialKey::from_token(token);
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(key).or_insert(SharedCredentialQuota {
+            active_scans: 0,
+            remaining: u32::MAX,
+            in_flight_reserved: 0,
+            reset: 0,
+            initialized: false,
+        });
+        entry.active_scans += 1;
+
+        if let Some(rl) = sample {
+            if !entry.initialized {
+                entry.initialized = true;
+                entry.reset = rl.reset;
+                entry.remaining = rl.remaining.saturating_sub(entry.in_flight_reserved);
+            } else if rl.reset > 0 && entry.reset > 0 && rl.reset > entry.reset {
+                // Newer GitHub core reset window: refresh remaining while preserving active reservations.
+                entry.reset = rl.reset;
+                entry.remaining = rl.remaining.saturating_sub(entry.in_flight_reserved);
+            } else {
+                // Same reset window: never inflate remaining and never discard outstanding reservations.
+                let effective = rl.remaining.saturating_sub(entry.in_flight_reserved);
+                entry.remaining = entry.remaining.min(effective);
+                if rl.reset > entry.reset {
+                    entry.reset = rl.reset;
+                }
+            }
+        }
+
+        SharedScanBudget {
+            coordinator: Arc::clone(self),
+            key,
             threshold,
             degraded: AtomicBool::new(false),
         }
     }
 
+    fn release_reservation(&self, key: CredentialKey, cost: u32) {
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&key) {
+            entry.in_flight_reserved = entry.in_flight_reserved.saturating_sub(cost);
+            if entry.active_scans == 0 && entry.in_flight_reserved == 0 {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+/// RAII reservation released automatically when an outbound GitHub HTTP batch completes or cancels.
+struct QuotaReservation {
+    coordinator: Arc<QuotaCoordinator>,
+    key: CredentialKey,
+    cost: u32,
+}
+
+impl Drop for QuotaReservation {
+    fn drop(&mut self) {
+        self.coordinator.release_reservation(self.key, self.cost);
+    }
+}
+
+/// Per-scan handle into a credential's shared quota bucket.
+struct SharedScanBudget {
+    coordinator: Arc<QuotaCoordinator>,
+    key: CredentialKey,
+    threshold: u32,
+    degraded: AtomicBool,
+}
+
+impl SharedScanBudget {
     fn is_low(&self) -> bool {
-        self.remaining.load(Ordering::SeqCst) <= self.threshold
+        self.remaining() <= self.threshold
     }
 
     fn is_degraded(&self) -> bool {
@@ -44,32 +150,68 @@ impl ScanBudget {
     }
 
     fn remaining(&self) -> u32 {
-        self.remaining.load(Ordering::SeqCst)
+        let map = self
+            .coordinator
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&self.key).map_or(0, |e| e.remaining)
     }
 
-    fn mark_degraded(&self) {
+    fn mark_rate_limited(&self) {
         self.degraded.store(true, Ordering::SeqCst);
+        let mut map = self
+            .coordinator
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.remaining = 0;
+        }
     }
 
-    /// Atomically reserves `cost` API calls if doing so keeps headroom above `threshold`.
-    /// Returns `false` and marks the scan degraded when the reserve would be breached.
-    fn try_reserve(&self, cost: u32) -> bool {
+    /// Atomically reserves `cost` API calls against the credential's shared headroom.
+    /// Returns `None` and marks the scan degraded when reserving would breach `threshold`.
+    fn try_reserve(&self, cost: u32) -> Option<QuotaReservation> {
         if self.is_degraded() {
-            return false;
+            return None;
         }
-        let mut current = self.remaining.load(Ordering::SeqCst);
-        loop {
-            if current <= self.threshold || current.saturating_sub(cost) < self.threshold {
-                self.mark_degraded();
-                return false;
-            }
-            let next = current - cost;
-            match self
-                .remaining
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
+        let mut map = self
+            .coordinator
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = map.get_mut(&self.key) else {
+            self.degraded.store(true, Ordering::SeqCst);
+            return None;
+        };
+        if entry.remaining <= self.threshold
+            || entry.remaining.saturating_sub(cost) < self.threshold
+        {
+            self.degraded.store(true, Ordering::SeqCst);
+            return None;
+        }
+        entry.remaining -= cost;
+        entry.in_flight_reserved = entry.in_flight_reserved.saturating_add(cost);
+        Some(QuotaReservation {
+            coordinator: Arc::clone(&self.coordinator),
+            key: self.key,
+            cost,
+        })
+    }
+}
+
+impl Drop for SharedScanBudget {
+    fn drop(&mut self) {
+        let mut map = self
+            .coordinator
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.active_scans = entry.active_scans.saturating_sub(1);
+            if entry.active_scans == 0 && entry.in_flight_reserved == 0 {
+                map.remove(&self.key);
             }
         }
     }
@@ -78,6 +220,7 @@ impl ScanBudget {
 pub struct ScanContext {
     pub github: Arc<dyn GitHubClient>,
     pub cache: Arc<CacheStore>,
+    pub quota_coordinator: Arc<QuotaCoordinator>,
     pub max_concurrency: usize,
 }
 
@@ -154,12 +297,10 @@ impl ScanContext {
             return Ok(empty_result);
         }
 
-        let initial_remaining = match self.github.get_rate_limit(token.as_deref()).await {
-            Ok(rl) => rl.remaining,
-            Err(_) => u32::MAX,
-        };
-        let budget = Arc::new(ScanBudget::new(
-            initial_remaining,
+        let initial_sample = self.github.get_rate_limit(token.as_deref()).await.ok();
+        let budget = Arc::new(self.quota_coordinator.begin_scan(
+            token.as_deref(),
+            initial_sample,
             RATE_LIMIT_DEGRADE_THRESHOLD,
         ));
         if budget.is_low() {
@@ -354,7 +495,7 @@ async fn scan_single_repo(
     repo: &GitHubRepoSummary,
     scope: &CacheScope,
     lease: &ScanLease,
-    budget: &ScanBudget,
+    budget: &SharedScanBudget,
     token: Option<&str>,
     bypass_repo_cache: bool,
     tx: &mpsc::Sender<ScanSseEvent>,
@@ -378,14 +519,14 @@ async fn scan_single_repo(
         };
     }
 
-    if !budget.try_reserve(CALLS_FOR_LANG_AND_TREE) {
+    let Some(lang_tree_reservation) = budget.try_reserve(CALLS_FOR_LANG_AND_TREE) else {
         let _ = tx
             .send(ScanSseEvent::Status {
                 message: format!("Scanning {} (fast metadata mode)...", repo.name),
             })
             .await;
         return metadata_only_repo_scan(repo, None);
-    }
+    };
 
     let _ = tx
         .send(ScanSseEvent::Status {
@@ -397,11 +538,12 @@ async fn scan_single_repo(
         github.get_repo_languages(owner, &repo.name, token),
         github.get_repo_tree_paths(owner, &repo.name, &repo.default_branch, token),
     );
+    drop(lang_tree_reservation);
 
     let languages = match langs_res {
         Ok(l) => l,
         Err(AppError::RateLimited(_)) => {
-            budget.mark_degraded();
+            budget.mark_rate_limited();
             let mut degraded_repo = metadata_only_repo_scan(repo, None);
             // Never mask an independent non-rate-limit error (e.g. 403 permission denial)
             // returned by the concurrent tree request as a quota-only degraded scan.
@@ -432,7 +574,7 @@ async fn scan_single_repo(
     let tree_paths = match tree_res {
         Ok(paths) => paths,
         Err(AppError::RateLimited(_)) => {
-            budget.mark_degraded();
+            budget.mark_rate_limited();
             return metadata_only_repo_scan(repo, Some(languages));
         }
         Err(err) => {
@@ -445,14 +587,15 @@ async fn scan_single_repo(
     let mut manifests = BTreeMap::new();
 
     for path in manifest_paths {
-        if !budget.try_reserve(1) {
+        let Some(manifest_reservation) = budget.try_reserve(1) else {
             repo_degraded = true;
             break;
-        }
-        match github
+        };
+        let manifest_res = github
             .get_manifest_text(owner, &repo.name, &path, token)
-            .await
-        {
+            .await;
+        drop(manifest_reservation);
+        match manifest_res {
             Ok(Some(text)) => {
                 manifests.insert(path, text);
             }
@@ -460,7 +603,7 @@ async fn scan_single_repo(
                 // Intentionally skipped (missing, binary, or above MAX_MANIFEST_BYTES)
             }
             Err(AppError::RateLimited(_)) => {
-                budget.mark_degraded();
+                budget.mark_rate_limited();
                 repo_degraded = true;
                 break;
             }
@@ -547,5 +690,52 @@ fn scope_label(scope: &CacheScope) -> String {
     match scope {
         CacheScope::Public => "public".to_string(),
         CacheScope::PrivateOwner(_) => "private".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_scans_share_credential_quota_without_discarding_inflight_reservations() {
+        let coord = Arc::new(QuotaCoordinator::default());
+        let sample = GitHubRateLimit {
+            limit: 60,
+            remaining: 16,
+            reset: 50_000,
+        };
+
+        // Scan 1 starts with 16 remaining (4 calls above threshold 12) and reserves 2 calls.
+        let scan_a = coord.begin_scan(Some("ghp_shared"), Some(sample), 12);
+        let res_a = scan_a.try_reserve(2).expect("first 2 calls fit above 12");
+        assert_eq!(scan_a.remaining(), 14);
+
+        // Scan 2 starts concurrently for the SAME credential while GitHub still reports 16;
+        // coordinator must preserve Scan 1's 2 in-flight reservations instead of resetting to 16.
+        let scan_b = coord.begin_scan(Some("ghp_shared"), Some(sample), 12);
+        assert_eq!(scan_b.remaining(), 14);
+        let res_b = scan_b
+            .try_reserve(2)
+            .expect("remaining 2 calls reach threshold 12");
+        assert_eq!(scan_b.remaining(), 12);
+
+        // Any further reservation from either scan must now be rejected (headroom protected at 12).
+        assert!(scan_a.try_reserve(1).is_none());
+        assert!(scan_b.try_reserve(1).is_none());
+        assert!(scan_a.is_degraded());
+        assert!(scan_b.is_degraded());
+
+        // Different credential has an independent quota bucket.
+        let other = coord.begin_scan(Some("ghp_other"), Some(sample), 12);
+        assert_eq!(other.remaining(), 16);
+        assert!(other.try_reserve(2).is_some());
+
+        drop(res_a);
+        drop(res_b);
+        drop(scan_a);
+        drop(scan_b);
+        drop(other);
+        assert!(coord.buckets.lock().unwrap().is_empty());
     }
 }

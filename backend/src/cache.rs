@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -251,11 +250,41 @@ impl Drop for ScanLease {
     }
 }
 
+#[derive(Default)]
+struct PatFenceState {
+    next_seq: u64,
+    active_attempts: usize,
+    /// Per-login high-water mark of the latest accepted PAT save, logout, or expiry while
+    /// any PAT validation attempt is in flight. Automatically cleared when `active_attempts == 0`.
+    min_seq_by_login: HashMap<String, u64>,
+}
+
+/// RAII ordering lease acquired before outbound GitHub PAT validation.
+/// Ensures stale or cancelled earlier attempts cannot create a session after a newer login,
+/// logout, or expiry even when the newer session row has already been deleted.
+pub struct PatAttemptLease {
+    fence: Arc<Mutex<PatFenceState>>,
+    seq: u64,
+}
+
+impl Drop for PatAttemptLease {
+    fn drop(&mut self) {
+        let mut fence = self
+            .fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fence.active_attempts = fence.active_attempts.saturating_sub(1);
+        if fence.active_attempts == 0 {
+            fence.min_seq_by_login.clear();
+        }
+    }
+}
+
 pub struct CacheStore {
     conn: Mutex<Connection>,
     fence: Arc<Mutex<FenceState>>,
+    pat_fence: Arc<Mutex<PatFenceState>>,
     degraded: Mutex<DegradedStore>,
-    pat_attempt_seq: AtomicU64,
     ttl_secs: u64,
     limits: CacheLimits,
 }
@@ -320,14 +349,24 @@ impl CacheStore {
                avatar_url TEXT NOT NULL,
                has_private_scope INTEGER NOT NULL,
                access_token TEXT NOT NULL,
-               expires_at INTEGER NOT NULL,
-               session_kind TEXT NOT NULL DEFAULT 'oauth',
-               created_seq INTEGER NOT NULL DEFAULT 0
+               expires_at INTEGER NOT NULL
+             );
+
+             -- Dedicated PAT session store isolated from OAuth `sessions` so rollbacks to
+             -- older binaries never read or transmit saved visitor PATs under legacy clients.
+             CREATE TABLE IF NOT EXISTS pat_sessions (
+               session_id TEXT PRIMARY KEY,
+               login TEXT NOT NULL,
+               avatar_url TEXT NOT NULL,
+               access_token TEXT NOT NULL,
+               expires_at INTEGER NOT NULL
              );
 
              DROP TABLE IF EXISTS profile_invalidations;
 
              CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_pat_sessions_expires_at ON pat_sessions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_pat_sessions_login ON pat_sessions(lower(login));
              CREATE INDEX IF NOT EXISTS idx_repo_cache_scanned_at ON repo_cache(scanned_at);
              CREATE INDEX IF NOT EXISTS idx_repo_cache_public_scanned_at
                ON repo_cache(scanned_at) WHERE visibility_scope = 'public';
@@ -367,55 +406,13 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to migrate profile_cache: {e}")))?;
         }
 
-        // Upgrade pre-existing local SQLite databases that lack session_kind / created_seq
-        // (defaults ensure full forward and rollback compatibility).
-        let mut has_session_kind_col = false;
-        let mut has_created_seq_col = false;
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(sessions)").map_err(|e| {
-                AppError::Internal(format!("failed to inspect sessions schema: {e}"))
-            })?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(|e| AppError::Internal(format!("failed to read sessions schema: {e}")))?;
-            for col in cols {
-                let name =
-                    col.map_err(|e| AppError::Internal(format!("schema column error: {e}")))?;
-                if name.eq_ignore_ascii_case("session_kind") {
-                    has_session_kind_col = true;
-                } else if name.eq_ignore_ascii_case("created_seq") {
-                    has_created_seq_col = true;
-                }
-            }
-        }
-        if !has_session_kind_col {
-            conn.execute(
-                "ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'oauth'",
-                [],
-            )
-            .map_err(|e| AppError::Internal(format!("failed to migrate sessions: {e}")))?;
-        }
-        if !has_created_seq_col {
-            conn.execute(
-                "ALTER TABLE sessions ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| {
-                AppError::Internal(format!("failed to migrate sessions created_seq: {e}"))
-            })?;
-        }
-
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_profile_cache_eviction
                ON profile_cache(scanned_at, generation);
              CREATE INDEX IF NOT EXISTS idx_profile_cache_public_eviction
                ON profile_cache(scanned_at, generation) WHERE scope = 'public';
              CREATE INDEX IF NOT EXISTS idx_profile_cache_private_eviction
-               ON profile_cache(scanned_at, generation) WHERE scope != 'public';
-             CREATE INDEX IF NOT EXISTS idx_sessions_pat_eviction
-               ON sessions(expires_at) WHERE session_kind = 'pat';
-             CREATE INDEX IF NOT EXISTS idx_sessions_pat_login
-               ON sessions(lower(login)) WHERE session_kind = 'pat';",
+               ON profile_cache(scanned_at, generation) WHERE scope != 'public';",
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
 
@@ -434,6 +431,13 @@ impl CacheStore {
             )
             .map_err(|e| {
                 AppError::Internal(format!("failed to prune expired startup sessions: {e}"))
+            })?;
+            tx.execute(
+                "DELETE FROM pat_sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to prune expired startup PAT sessions: {e}"))
             })?;
             tx.execute(
                 "DELETE FROM profile_cache WHERE scanned_at < ?1",
@@ -456,7 +460,6 @@ impl CacheStore {
                 let (max_r_rows, max_r_bytes) = limits.repo_pool(is_public);
                 rebalance_repo_pool(&tx, is_public, max_r_rows, max_r_bytes)?;
             }
-            rebalance_pat_sessions(&tx, limits.max_pat_sessions)?;
             tx.commit().map_err(|e| {
                 AppError::Internal(format!("failed to commit startup rebalance tx: {e}"))
             })?;
@@ -490,13 +493,6 @@ impl CacheStore {
             .map_err(|e| {
                 AppError::Internal(format!("failed to initialize cache generation: {e}"))
             })?;
-        let max_pat_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(created_seq), 0) FROM sessions",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| AppError::Internal(format!("failed to read max PAT sequence: {e}")))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -504,8 +500,8 @@ impl CacheStore {
                 next_gen: u64::try_from(max_gen).unwrap_or(0),
                 entries: HashMap::new(),
             })),
+            pat_fence: Arc::new(Mutex::new(PatFenceState::default())),
             degraded: Mutex::new(DegradedStore::default()),
-            pat_attempt_seq: AtomicU64::new(u64::try_from(max_pat_seq.max(0)).unwrap_or(0)),
             ttl_secs,
             limits,
         })
@@ -1187,13 +1183,21 @@ impl CacheStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = conn
+        let removed_oauth = conn
             .execute(
                 "DELETE FROM sessions WHERE expires_at <= ?1",
                 params![now_secs],
             )
             .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
-        Ok(removed)
+        let removed_pat = conn
+            .execute(
+                "DELETE FROM pat_sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to purge expired PAT sessions: {e}"))
+            })?;
+        Ok(removed_oauth + removed_pat)
     }
 
     pub fn save_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
@@ -1210,15 +1214,14 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
         tx.execute(
-            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at, session_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'oauth')
+            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(session_id) DO UPDATE SET
                login = excluded.login,
                avatar_url = excluded.avatar_url,
                has_private_scope = excluded.has_private_scope,
                access_token = excluded.access_token,
-               expires_at = excluded.expires_at,
-               session_kind = 'oauth'",
+               expires_at = excluded.expires_at",
             params![
                 session.session_id,
                 session.login,
@@ -1234,75 +1237,119 @@ impl CacheStore {
         Ok(())
     }
 
-    /// Allocates a monotonic attempt sequence number before outbound GitHub PAT validation
-    /// so a stale or cancelled earlier submission can never delete a newer accepted PAT session.
+    /// Acquires an RAII ordering lease before outbound GitHub PAT validation so stale or
+    /// cancelled earlier attempts cannot establish a session after a newer login, logout, or expiry.
     #[must_use]
-    pub fn next_pat_attempt_seq(&self) -> u64 {
-        self.pat_attempt_seq.fetch_add(1, Ordering::SeqCst) + 1
+    pub fn begin_pat_attempt(&self) -> PatAttemptLease {
+        let mut fence = self
+            .pat_fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fence.next_seq = fence.next_seq.saturating_add(1);
+        fence.active_attempts = fence.active_attempts.saturating_add(1);
+        PatAttemptLease {
+            fence: Arc::clone(&self.pat_fence),
+            seq: fence.next_seq,
+        }
     }
 
-    /// Stores a public PAT-backed session in an isolated, bounded SQLite pool.
-    /// Replaces any older PAT row for the same GitHub login (`created_seq < attempt_seq`),
-    /// refuses stale completions (`created_seq >= attempt_seq`) without disturbing the newer
-    /// session, and enforces `limits.max_pat_sessions` without touching OAuth sessions.
+    /// Stores a public PAT-backed session in the isolated `pat_sessions` SQLite table.
+    /// - Refuses stale attempts (`lease.seq <= min_seq_by_login[login]`) independently of row
+    ///   deletion/logout/expiry while overlapping attempts remain in flight.
+    /// - Replaces any prior PAT row for the same GitHub login.
+    /// - Enforces `limits.max_pat_sessions` by rejecting new distinct accounts with `503`
+    ///   when full (after purging expired rows) instead of terminating another user's active session.
     pub fn save_pat_session(
         &self,
+        lease: &PatAttemptLease,
         session: &StoredSession,
         now_secs: i64,
-        attempt_seq: u64,
     ) -> Result<bool, AppError> {
-        let seq_i64 = i64::try_from(attempt_seq).unwrap_or(i64::MAX);
+        let login_lower = session.login.to_ascii_lowercase();
+        // Strict lock ordering across CacheStore: always acquire `conn` before `pat_fence`.
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pat_fence = self
+            .pat_fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if pat_fence
+            .min_seq_by_login
+            .get(&login_lower)
+            .is_some_and(|&min_s| lease.seq <= min_s)
+        {
+            return Ok(false);
+        }
+
         let tx = conn
             .transaction()
             .map_err(|e| AppError::Internal(format!("failed to begin PAT session tx: {e}")))?;
         let expired_deleted = tx
             .execute(
-                "DELETE FROM sessions WHERE expires_at <= ?1",
+                "DELETE FROM pat_sessions WHERE expires_at <= ?1",
                 params![now_secs],
             )
-            .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
+            .map_err(|e| {
+                AppError::Internal(format!("failed to purge expired PAT sessions: {e}"))
+            })?;
 
-        let existing_max_seq: Option<i64> = tx
+        let existing_for_login: i64 = tx
             .query_row(
-                "SELECT MAX(created_seq) FROM sessions WHERE session_kind = 'pat' AND lower(login) = lower(?1)",
-                params![session.login],
+                "SELECT COUNT(*) FROM pat_sessions WHERE lower(login) = ?1",
+                params![login_lower],
                 |r| r.get(0),
             )
-            .map_err(|e| AppError::Internal(format!("failed to check PAT session sequence: {e}")))?;
-        if existing_max_seq.is_some_and(|existing| existing >= seq_i64) {
-            tx.commit().map_err(|e| {
-                AppError::Internal(format!("failed to commit stale PAT cleanup tx: {e}"))
-            })?;
-            return Ok(false);
+            .map_err(|e| AppError::Internal(format!("failed to inspect PAT session slot: {e}")))?;
+        if existing_for_login == 0 {
+            let active_pat_count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM pat_sessions", [], |r| r.get(0))
+                .map_err(|e| AppError::Internal(format!("failed to count PAT sessions: {e}")))?;
+            let cap = self.limits.max_pat_sessions.max(1);
+            if usize::try_from(active_pat_count.max(0)).unwrap_or(usize::MAX) >= cap {
+                tx.commit().map_err(|e| {
+                    AppError::Internal(format!("failed to commit PAT cleanup tx: {e}"))
+                })?;
+                if expired_deleted > 0 {
+                    let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
+                }
+                return Err(AppError::ServiceUnavailable(
+                    "Active GitHub token session capacity is full. Please sign in with GitHub OAuth or retry shortly."
+                        .to_string(),
+                ));
+            }
         }
 
         let replaced_deleted = tx
             .execute(
-                "DELETE FROM sessions WHERE session_kind = 'pat' AND lower(login) = lower(?1)",
-                params![session.login],
+                "DELETE FROM pat_sessions WHERE lower(login) = ?1",
+                params![login_lower],
             )
             .map_err(|e| AppError::Internal(format!("failed to replace prior PAT session: {e}")))?;
         tx.execute(
-            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at, session_kind, created_seq)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, 'pat', ?6)",
+            "INSERT INTO pat_sessions (session_id, login, avatar_url, access_token, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 session.session_id,
                 session.login,
                 session.avatar_url,
                 session.access_token,
                 session.expires_at,
-                seq_i64
             ],
         )
         .map_err(|e| AppError::Internal(format!("failed to store PAT session: {e}")))?;
-        let evicted = rebalance_pat_sessions(&tx, self.limits.max_pat_sessions)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit PAT session tx: {e}")))?;
-        if expired_deleted > 0 || replaced_deleted > 0 || evicted > 0 {
+
+        let entry = pat_fence.min_seq_by_login.entry(login_lower).or_insert(0);
+        if lease.seq > *entry {
+            *entry = lease.seq;
+        }
+        drop(pat_fence);
+
+        if expired_deleted > 0 || replaced_deleted > 0 {
             let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
         }
         Ok(true)
@@ -1317,7 +1364,7 @@ impl CacheStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row: Option<(String, String, String, i64, String, i64)> = conn
+        let oauth_row: Option<(String, String, String, i64, String, i64)> = conn
             .query_row(
                 "SELECT session_id, login, avatar_url, has_private_scope, access_token, expires_at
                  FROM sessions WHERE session_id = ?1",
@@ -1336,17 +1383,60 @@ impl CacheStore {
             .optional()
             .map_err(|e| AppError::Internal(format!("session query failed: {e}")))?;
 
-        let Some((session_id, login, avatar_url, has_private_scope, access_token, expires_at)) =
-            row
-        else {
+        if let Some((session_id, login, avatar_url, has_private_scope, access_token, expires_at)) =
+            oauth_row
+        {
+            if expires_at <= now_secs {
+                let _ = conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                );
+                return Ok(None);
+            }
+            return Ok(Some(StoredSession {
+                session_id,
+                login,
+                avatar_url,
+                has_private_scope: has_private_scope != 0,
+                access_token,
+                expires_at,
+            }));
+        }
+
+        let pat_row: Option<(String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT session_id, login, avatar_url, access_token, expires_at
+                 FROM pat_sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("PAT session query failed: {e}")))?;
+
+        let Some((session_id, login, avatar_url, access_token, expires_at)) = pat_row else {
             return Ok(None);
         };
 
         if expires_at <= now_secs {
             let _ = conn.execute(
-                "DELETE FROM sessions WHERE session_id = ?1",
+                "DELETE FROM pat_sessions WHERE session_id = ?1",
                 params![session_id],
             );
+            let mut pat_fence = self
+                .pat_fence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pat_fence.active_attempts > 0 {
+                pat_fence.next_seq = pat_fence.next_seq.saturating_add(1);
+                let seq = pat_fence.next_seq;
+                let entry = pat_fence
+                    .min_seq_by_login
+                    .entry(login.to_ascii_lowercase())
+                    .or_insert(0);
+                if seq > *entry {
+                    *entry = seq;
+                }
+            }
             return Ok(None);
         }
 
@@ -1354,7 +1444,7 @@ impl CacheStore {
             session_id,
             login,
             avatar_url,
-            has_private_scope: has_private_scope != 0,
+            has_private_scope: false,
             access_token,
             expires_at,
         }))
@@ -1365,45 +1455,44 @@ impl CacheStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pat_login: Option<String> = conn
+            .query_row(
+                "SELECT login FROM pat_sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("failed to look up PAT session: {e}")))?;
         conn.execute(
             "DELETE FROM sessions WHERE session_id = ?1",
             params![session_id],
         )
         .map_err(|e| AppError::Internal(format!("failed to delete session: {e}")))?;
+        conn.execute(
+            "DELETE FROM pat_sessions WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to delete PAT session: {e}")))?;
+
+        if let Some(login) = pat_login {
+            let mut pat_fence = self
+                .pat_fence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pat_fence.active_attempts > 0 {
+                pat_fence.next_seq = pat_fence.next_seq.saturating_add(1);
+                let seq = pat_fence.next_seq;
+                let entry = pat_fence
+                    .min_seq_by_login
+                    .entry(login.to_ascii_lowercase())
+                    .or_insert(0);
+                if seq > *entry {
+                    *entry = seq;
+                }
+            }
+        }
         Ok(())
     }
-}
-
-fn rebalance_pat_sessions(
-    tx: &Transaction<'_>,
-    max_pat_sessions: usize,
-) -> Result<usize, AppError> {
-    let cap = max_pat_sessions.max(1);
-    let count: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sessions WHERE session_kind = 'pat'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| AppError::Internal(format!("failed to count PAT sessions: {e}")))?;
-    let excess = usize::try_from(count.max(0))
-        .unwrap_or(usize::MAX)
-        .saturating_sub(cap);
-    if excess == 0 {
-        return Ok(0);
-    }
-    let deleted = tx
-        .execute(
-            "DELETE FROM sessions WHERE session_id IN (
-               SELECT session_id FROM sessions
-               WHERE session_kind = 'pat'
-               ORDER BY expires_at ASC, rowid ASC
-               LIMIT ?1
-             )",
-            params![excess as i64],
-        )
-        .map_err(|e| AppError::Internal(format!("failed to evict excess PAT sessions: {e}")))?;
-    Ok(deleted)
 }
 
 fn rebalance_profile_pool(
@@ -2295,15 +2384,16 @@ mod tests {
             )
             .unwrap();
 
-        // Repeated signed-out PAT submissions for same login keep strictly 1 PAT row,
-        // and a stale/cancelled earlier submission (seq 1) arriving after seq 2 never revokes seq 2.
-        let seq1 = store.next_pat_attempt_seq();
-        let seq2 = store.next_pat_attempt_seq();
+        // 1. Stale earlier attempt A arriving AFTER newer attempt B saved AND logged out MUST
+        //    still be rejected even though B's row was already deleted!
+        let lease_a = store.begin_pat_attempt();
+        let lease_b = store.begin_pat_attempt();
         assert!(
             store
                 .save_pat_session(
+                    &lease_b,
                     &StoredSession {
-                        session_id: "pat_alice_2".to_string(),
+                        session_id: "pat_alice_b".to_string(),
                         login: "alice".to_string(),
                         avatar_url: String::new(),
                         has_private_scope: false,
@@ -2311,15 +2401,19 @@ mod tests {
                         expires_at: now + 200,
                     },
                     now,
-                    seq2,
                 )
                 .unwrap()
         );
+        drop(lease_b);
+        store.delete_session("pat_alice_b").unwrap();
+        assert!(store.get_session("pat_alice_b", now).unwrap().is_none());
+
         assert!(
             !store
                 .save_pat_session(
+                    &lease_a,
                     &StoredSession {
-                        session_id: "pat_alice_1".to_string(),
+                        session_id: "pat_alice_a".to_string(),
                         login: "Alice".to_string(),
                         avatar_url: String::new(),
                         has_private_scope: false,
@@ -2327,20 +2421,39 @@ mod tests {
                         expires_at: now + 100,
                     },
                     now,
-                    seq1,
                 )
                 .unwrap()
         );
-        assert!(store.get_session("pat_alice_1", now).unwrap().is_none());
-        assert!(store.get_session("pat_alice_2", now).unwrap().is_some());
-        assert!(store.get_session("oauth_alice", now).unwrap().is_some());
+        drop(lease_a);
+        assert!(store.get_session("pat_alice_a", now).unwrap().is_none());
+        assert!(store.pat_fence.lock().unwrap().min_seq_by_login.is_empty());
 
-        // Reaching max_pat_sessions = 2 evicts only the oldest PAT session, keeping OAuth intact.
-        let seq3 = store.next_pat_attempt_seq();
-        let seq4 = store.next_pat_attempt_seq();
+        // 2. Reaching max_pat_sessions = 2 rejects a third distinct account with 503 instead
+        //    of terminating another user's unexpired PAT session, while OAuth stays untouched,
+        //    and PAT rows never enter the legacy OAuth `sessions` table.
+        let lease_1 = store.begin_pat_attempt();
+        let lease_2 = store.begin_pat_attempt();
+        let lease_3 = store.begin_pat_attempt();
         assert!(
             store
                 .save_pat_session(
+                    &lease_1,
+                    &StoredSession {
+                        session_id: "pat_alice_live".to_string(),
+                        login: "alice".to_string(),
+                        avatar_url: String::new(),
+                        has_private_scope: false,
+                        access_token: "ghp_alice".to_string(),
+                        expires_at: now + 300,
+                    },
+                    now,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_pat_session(
+                    &lease_2,
                     &StoredSession {
                         session_id: "pat_bob".to_string(),
                         login: "bob".to_string(),
@@ -2350,31 +2463,41 @@ mod tests {
                         expires_at: now + 300,
                     },
                     now,
-                    seq3,
                 )
                 .unwrap()
         );
-        assert!(
-            store
-                .save_pat_session(
-                    &StoredSession {
-                        session_id: "pat_carol".to_string(),
-                        login: "carol".to_string(),
-                        avatar_url: String::new(),
-                        has_private_scope: false,
-                        access_token: "ghp_carol".to_string(),
-                        expires_at: now + 400,
-                    },
-                    now,
-                    seq4,
-                )
-                .unwrap()
-        );
+        assert!(matches!(
+            store.save_pat_session(
+                &lease_3,
+                &StoredSession {
+                    session_id: "pat_carol".to_string(),
+                    login: "carol".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_carol".to_string(),
+                    expires_at: now + 400,
+                },
+                now,
+            ),
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        drop(lease_1);
+        drop(lease_2);
+        drop(lease_3);
 
-        assert!(store.get_session("pat_alice_2", now).unwrap().is_none());
+        assert!(store.get_session("pat_alice_live", now).unwrap().is_some());
         assert!(store.get_session("pat_bob", now).unwrap().is_some());
-        assert!(store.get_session("pat_carol", now).unwrap().is_some());
+        assert!(store.get_session("pat_carol", now).unwrap().is_none());
         assert!(store.get_session("oauth_alice", now).unwrap().is_some());
+
+        // Legacy `sessions` table holds strictly the 1 OAuth row (zero PAT rows visible on rollback).
+        let legacy_sessions_count: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_sessions_count, 1);
     }
 
     #[test]

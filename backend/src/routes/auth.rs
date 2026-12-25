@@ -360,7 +360,7 @@ pub async fn connect_token(
         ));
     }
 
-    let attempt_seq = state.cache.next_pat_attempt_seq();
+    let attempt_lease = state.cache.begin_pat_attempt();
     let user_info = state.github.get_authenticated_user(token).await?;
     if user_info.has_disallowed_pat_scopes() {
         return Err(AppError::BadRequest(
@@ -384,10 +384,10 @@ pub async fn connect_token(
     };
     if !state
         .cache
-        .save_pat_session(&stored, now_secs, attempt_seq)?
+        .save_pat_session(&attempt_lease, &stored, now_secs)?
     {
         return Err(AppError::BadRequest(
-            "A newer sign-in completed for this account. Please retry.".to_string(),
+            "A newer sign-in or logout completed for this account. Please retry.".to_string(),
         ));
     }
 

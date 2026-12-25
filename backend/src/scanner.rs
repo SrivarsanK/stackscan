@@ -83,12 +83,16 @@ impl QuotaCoordinator {
                 entry.initialized = true;
                 entry.reset = rl.reset;
                 entry.remaining = rl.remaining.saturating_sub(entry.in_flight_reserved);
+            } else if rl.reset > 0 && entry.reset > 0 && rl.reset < entry.reset {
+                // Delayed sample from an older GitHub reset window: ignore completely so it
+                // never reduces or overwrites the replenished window's balance.
             } else if rl.reset > 0 && entry.reset > 0 && rl.reset > entry.reset {
                 // Newer GitHub core reset window: refresh remaining while preserving active reservations.
                 entry.reset = rl.reset;
                 entry.remaining = rl.remaining.saturating_sub(entry.in_flight_reserved);
             } else {
-                // Same reset window: never inflate remaining and never discard outstanding reservations.
+                // Same reset window (or unknown reset=0): never inflate remaining and never
+                // discard outstanding reservations.
                 let effective = rl.remaining.saturating_sub(entry.in_flight_reserved);
                 entry.remaining = entry.remaining.min(effective);
                 if rl.reset > entry.reset {
@@ -124,6 +128,13 @@ struct QuotaReservation {
     coordinator: Arc<QuotaCoordinator>,
     key: CredentialKey,
     cost: u32,
+    window_reset: i64,
+}
+
+impl QuotaReservation {
+    fn window_reset(&self) -> i64 {
+        self.window_reset
+    }
 }
 
 impl Drop for QuotaReservation {
@@ -158,7 +169,10 @@ impl SharedScanBudget {
         map.get(&self.key).map_or(0, |e| e.remaining)
     }
 
-    fn mark_rate_limited(&self) {
+    /// Marks this scan degraded and zeroes the shared credential balance ONLY when the
+    /// rate-limit failure belongs to the current (or unknown) reset window, preventing a late
+    /// failure from an older window from starving a newer replenished quota window.
+    fn mark_rate_limited(&self, observed_reset: i64) {
         self.degraded.store(true, Ordering::SeqCst);
         let mut map = self
             .coordinator
@@ -166,7 +180,11 @@ impl SharedScanBudget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.key) {
-            entry.remaining = 0;
+            let from_older_window =
+                observed_reset > 0 && entry.reset > 0 && observed_reset < entry.reset;
+            if !from_older_window {
+                entry.remaining = 0;
+            }
         }
     }
 
@@ -193,10 +211,12 @@ impl SharedScanBudget {
         }
         entry.remaining -= cost;
         entry.in_flight_reserved = entry.in_flight_reserved.saturating_add(cost);
+        let window_reset = entry.reset;
         Some(QuotaReservation {
             coordinator: Arc::clone(&self.coordinator),
             key: self.key,
             cost,
+            window_reset,
         })
     }
 }
@@ -527,6 +547,7 @@ async fn scan_single_repo(
             .await;
         return metadata_only_repo_scan(repo, None);
     };
+    let lang_tree_window = lang_tree_reservation.window_reset();
 
     let _ = tx
         .send(ScanSseEvent::Status {
@@ -543,7 +564,7 @@ async fn scan_single_repo(
     let languages = match langs_res {
         Ok(l) => l,
         Err(AppError::RateLimited(_)) => {
-            budget.mark_rate_limited();
+            budget.mark_rate_limited(lang_tree_window);
             let mut degraded_repo = metadata_only_repo_scan(repo, None);
             // Never mask an independent non-rate-limit error (e.g. 403 permission denial)
             // returned by the concurrent tree request as a quota-only degraded scan.
@@ -574,7 +595,7 @@ async fn scan_single_repo(
     let tree_paths = match tree_res {
         Ok(paths) => paths,
         Err(AppError::RateLimited(_)) => {
-            budget.mark_rate_limited();
+            budget.mark_rate_limited(lang_tree_window);
             return metadata_only_repo_scan(repo, Some(languages));
         }
         Err(err) => {
@@ -591,6 +612,7 @@ async fn scan_single_repo(
             repo_degraded = true;
             break;
         };
+        let manifest_window = manifest_reservation.window_reset();
         let manifest_res = github
             .get_manifest_text(owner, &repo.name, &path, token)
             .await;
@@ -603,7 +625,7 @@ async fn scan_single_repo(
                 // Intentionally skipped (missing, binary, or above MAX_MANIFEST_BYTES)
             }
             Err(AppError::RateLimited(_)) => {
-                budget.mark_rate_limited();
+                budget.mark_rate_limited(manifest_window);
                 repo_degraded = true;
                 break;
             }
@@ -736,6 +758,58 @@ mod tests {
         drop(scan_a);
         drop(scan_b);
         drop(other);
+        assert!(coord.buckets.lock().unwrap().is_empty());
+
+        // Delayed pre-reset sample and late old-window rate-limit failure must NOT degrade
+        // a newer replenished quota window.
+        let old_scan = coord.begin_scan(
+            Some("ghp_rollover"),
+            Some(GitHubRateLimit {
+                limit: 60,
+                remaining: 15,
+                reset: 50_000,
+            }),
+            12,
+        );
+        let old_res = old_scan.try_reserve(2).expect("old window allows 2");
+        let old_window = old_res.window_reset();
+        drop(old_res);
+
+        // Newer window arrives with 50 remaining (reset = 60_000).
+        let new_scan = coord.begin_scan(
+            Some("ghp_rollover"),
+            Some(GitHubRateLimit {
+                limit: 60,
+                remaining: 50,
+                reset: 60_000,
+            }),
+            12,
+        );
+        assert_eq!(new_scan.remaining(), 50);
+
+        // Delayed sample from old window (reset = 50_000, remaining = 0) must be ignored.
+        let delayed_scan = coord.begin_scan(
+            Some("ghp_rollover"),
+            Some(GitHubRateLimit {
+                limit: 60,
+                remaining: 0,
+                reset: 50_000,
+            }),
+            12,
+        );
+        assert_eq!(new_scan.remaining(), 50);
+
+        // Late rate-limit failure from old window must NOT zero out the 60_000 window balance.
+        old_scan.mark_rate_limited(old_window);
+        assert_eq!(new_scan.remaining(), 50);
+        assert!(new_scan.try_reserve(2).is_some());
+
+        // Current-window rate-limit failure DOES zero the 60_000 window balance.
+        new_scan.mark_rate_limited(60_000);
+        assert_eq!(new_scan.remaining(), 0);
+        drop(delayed_scan);
+        drop(new_scan);
+        drop(old_scan);
         assert!(coord.buckets.lock().unwrap().is_empty());
     }
 }

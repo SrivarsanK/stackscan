@@ -1947,10 +1947,11 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
 
     let saved_now = chrono::Utc::now().timestamp();
     let saved_exp = saved_now + 3600;
-    let saved_seq = bad_upstream_state.cache.next_pat_attempt_seq();
+    let saved_lease = bad_upstream_state.cache.begin_pat_attempt();
     bad_upstream_state
         .cache
         .save_pat_session(
+            &saved_lease,
             &stackscan_server::models::StoredSession {
                 session_id: "saved_pat_sess".to_string(),
                 login: "octocat".to_string(),
@@ -1960,9 +1961,9 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
                 expires_at: saved_exp,
             },
             saved_now,
-            saved_seq,
         )
         .unwrap();
+    drop(saved_lease);
     let saved_cookie = format!(
         "stackscan_session={}",
         stackscan_server::session::sign_session_token(

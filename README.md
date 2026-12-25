@@ -81,7 +81,7 @@ docker build -t stackscan:local .
 docker run --rm -p 8080:8080 -v stackscan-data:/data stackscan:local
 ```
 
-Or deploy directly with `render.yaml` on Render (uses Render `starter` plan with a persistent disk for SQLite WAL; note that direct Docker runs default to `TRUST_PROXY=false` while `render.yaml` sets `TRUST_PROXY=true` behind Render's edge proxy).
+Or deploy directly with `render.yaml` on Render (uses Render `starter` plan with a persistent disk for SQLite WAL; note that direct Docker runs default to `TRUST_PROXY=false` while `render.yaml` sets `TRUST_PROXY=true` behind Render's edge proxy). When upgrading an existing pre-v1 SQLite volume, stop other database writers first and ensure free volume headroom for the one-time best-effort `auto_vacuum = INCREMENTAL` rebuild (startup prunes expired data and rebalances all four cache pools first, and falls back cleanly with a warning if the rebuild is deferred).
 
 ## API Endpoints
 

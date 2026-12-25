@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use tracing::warn;
 
 use crate::error::AppError;
 use crate::models::{ProfileScanResult, ScanOptions, StoredSession};
@@ -151,7 +153,7 @@ impl CacheStore {
         ttl_secs: u64,
         limits: CacheLimits,
     ) -> Result<Self, AppError> {
-        let conn = if database_path == ":memory:" {
+        let mut conn = if database_path == ":memory:" {
             Connection::open_in_memory()
         } else {
             if let Some(parent) = Path::new(database_path).parent()
@@ -165,27 +167,12 @@ impl CacheStore {
         }
         .map_err(|e| AppError::Internal(format!("failed to open SQLite database: {e}")))?;
 
-        // Configure busy timeout first, then migrate pre-existing mode-0 databases once via VACUUM
-        // so PRAGMA incremental_vacuum actually reclaims pages while preserving all cache & session rows.
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")
-            .map_err(|e| AppError::Internal(format!("failed to set SQLite busy_timeout: {e}")))?;
-
-        let auto_vacuum_mode: i64 = conn
-            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
-            .map_err(|e| {
-                AppError::Internal(format!("failed to read SQLite auto_vacuum mode: {e}"))
-            })?;
-        if auto_vacuum_mode != 2 {
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-                .map_err(|e| {
-                    AppError::Internal(format!(
-                        "failed to migrate SQLite database to incremental auto_vacuum: {e}"
-                    ))
-                })?;
-        }
-
+        // Configure busy timeout and set INCREMENTAL before creating tables (takes effect
+        // immediately on brand-new databases without requiring a VACUUM rebuild).
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
 
@@ -262,6 +249,67 @@ impl CacheStore {
             [],
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
+
+        // Prune expired rows and rebalance all four cache pools (public/private profiles and repos)
+        // against the configured limits on startup so upgraded volumes immediately respect the
+        // combined ceiling and maximize free headroom before any legacy auto_vacuum rebuild.
+        let now_secs = Utc::now().timestamp();
+        let cutoff = now_secs.saturating_sub(ttl_secs as i64);
+        {
+            let tx = conn.transaction().map_err(|e| {
+                AppError::Internal(format!("failed to begin startup rebalance tx: {e}"))
+            })?;
+            tx.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to prune expired startup sessions: {e}"))
+            })?;
+            tx.execute(
+                "DELETE FROM profile_cache WHERE scanned_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to prune expired startup profiles: {e}"))
+            })?;
+            tx.execute(
+                "DELETE FROM repo_cache WHERE scanned_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("failed to prune expired startup repos: {e}"))
+            })?;
+
+            for is_public in [true, false] {
+                let (max_rows, max_bytes) = limits.profile_pool(is_public);
+                rebalance_profile_pool(&tx, is_public, max_rows, max_bytes)?;
+                let (max_r_rows, max_r_bytes) = limits.repo_pool(is_public);
+                rebalance_repo_pool(&tx, is_public, max_r_rows, max_r_bytes)?;
+            }
+            tx.commit().map_err(|e| {
+                AppError::Internal(format!("failed to commit startup rebalance tx: {e}"))
+            })?;
+        }
+
+        // Best-effort one-time migration of pre-existing mode-0 databases after pruning/rebalancing.
+        // Kept non-fatal so tight disk headroom or concurrent access cannot block service startup,
+        // /health, authentication, or future cleanup recovery.
+        match conn.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0)) {
+            Ok(2) => {}
+            Ok(mode) => {
+                if let Err(err) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+                    warn!(
+                        auto_vacuum_mode = mode,
+                        error = %err,
+                        "Deferred legacy SQLite auto_vacuum migration; continuing startup with reusable freelist pages"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to read SQLite auto_vacuum mode on startup");
+            }
+        }
 
         let max_gen: i64 = conn
             .query_row(
@@ -954,6 +1002,108 @@ impl CacheStore {
     }
 }
 
+fn rebalance_profile_pool(
+    tx: &Transaction<'_>,
+    is_public: bool,
+    max_rows: usize,
+    max_bytes: u64,
+) -> Result<(), AppError> {
+    let pool_sql = if is_public {
+        "scope = 'public'"
+    } else {
+        "scope != 'public'"
+    };
+    let usage_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+         FROM profile_cache WHERE {pool_sql}"
+    );
+    let victim_sql = format!(
+        "SELECT rowid, LENGTH(CAST(payload_json AS BLOB))
+         FROM profile_cache WHERE {pool_sql}
+         ORDER BY scanned_at ASC, generation ASC LIMIT 1"
+    );
+    let (mut count, mut bytes): (u64, u64) = tx
+        .query_row(&usage_sql, [], |r| {
+            Ok((
+                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })
+        .map_err(|e| AppError::Internal(format!("failed to inspect startup profile pool: {e}")))?;
+
+    let max_rows = max_rows as u64;
+    while count > max_rows || bytes > max_bytes {
+        let victim: Option<(i64, i64)> = tx
+            .query_row(&victim_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(|e| {
+                AppError::Internal(format!("failed to select startup profile victim: {e}"))
+            })?;
+        let Some((victim_rowid, victim_bytes)) = victim else {
+            break;
+        };
+        tx.execute(
+            "DELETE FROM profile_cache WHERE rowid = ?1",
+            params![victim_rowid],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to trim startup profile pool: {e}")))?;
+        count = count.saturating_sub(1);
+        bytes = bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+    }
+    Ok(())
+}
+
+fn rebalance_repo_pool(
+    tx: &Transaction<'_>,
+    is_public: bool,
+    max_rows: usize,
+    max_bytes: u64,
+) -> Result<(), AppError> {
+    let pool_sql = if is_public {
+        "visibility_scope = 'public'"
+    } else {
+        "visibility_scope != 'public'"
+    };
+    let usage_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))), 0)
+         FROM repo_cache WHERE {pool_sql}"
+    );
+    let victim_sql = format!(
+        "SELECT rowid, LENGTH(CAST(languages_json AS BLOB)) + LENGTH(CAST(technologies_json AS BLOB))
+         FROM repo_cache WHERE {pool_sql}
+         ORDER BY scanned_at ASC LIMIT 1"
+    );
+    let (mut count, mut bytes): (u64, u64) = tx
+        .query_row(&usage_sql, [], |r| {
+            Ok((
+                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })
+        .map_err(|e| AppError::Internal(format!("failed to inspect startup repo pool: {e}")))?;
+
+    let max_rows = max_rows as u64;
+    while count > max_rows || bytes > max_bytes {
+        let victim: Option<(i64, i64)> = tx
+            .query_row(&victim_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(|e| {
+                AppError::Internal(format!("failed to select startup repo victim: {e}"))
+            })?;
+        let Some((victim_rowid, victim_bytes)) = victim else {
+            break;
+        };
+        tx.execute(
+            "DELETE FROM repo_cache WHERE rowid = ?1",
+            params![victim_rowid],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to trim startup repo pool: {e}")))?;
+        count = count.saturating_sub(1);
+        bytes = bytes.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy.db");
         let db_str = db_path.to_str().unwrap();
+        let now = Utc::now().timestamp();
 
         // Simulate a pre-existing database created with auto_vacuum = NONE (mode 0) and no generation column.
         {
@@ -1420,13 +1571,18 @@ mod tests {
             };
             let payload = serde_json::to_string(&sample_result("legacy", "public")).unwrap();
             raw.execute(
-                "INSERT INTO profile_cache VALUES ('legacy', 'public', ?1, ?2, 1000)",
-                params![opts.options_key(), payload],
+                "INSERT INTO profile_cache VALUES ('legacy', 'public', ?1, ?2, ?3)",
+                params![opts.options_key(), payload, now - 60],
             )
             .unwrap();
             raw.execute(
-                "INSERT INTO sessions VALUES ('s1', 'alice', '', 0, 'tok', 9999)",
-                [],
+                "INSERT INTO profile_cache VALUES ('expired', 'public', ?1, ?2, ?3)",
+                params![opts.options_key(), payload, now - 10_000],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions VALUES ('s1', 'alice', '', 0, 'tok', ?1)",
+                params![now + 3600],
             )
             .unwrap();
             let mode: i64 = raw
@@ -1435,7 +1591,8 @@ mod tests {
             assert_eq!(mode, 0);
         }
 
-        // Opening via CacheStore migrates auto_vacuum to mode 2 (INCREMENTAL) while preserving all rows.
+        // Opening via CacheStore prunes expired rows first, then migrates auto_vacuum to mode 2
+        // while preserving all valid cache and session rows.
         let store = CacheStore::open(db_str, 3600).unwrap();
         {
             let conn = store.conn.lock().unwrap();
@@ -1453,11 +1610,148 @@ mod tests {
         };
         assert!(
             store
-                .get_profile("legacy", &CacheScope::Public, opts, 1100)
+                .get_profile("legacy", &CacheScope::Public, opts, now)
                 .unwrap()
                 .is_some()
         );
-        assert!(store.get_session("s1", 1100).unwrap().is_some());
+        assert!(
+            store
+                .get_profile("expired", &CacheScope::Public, opts, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_session("s1", now).unwrap().is_some());
+    }
+
+    #[test]
+    fn rebalances_all_four_cache_pools_on_startup_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rebalance.db");
+        let db_str = db_path.to_str().unwrap();
+        let now = Utc::now().timestamp();
+
+        let opts_pub = ScanOptions {
+            include_private: false,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+        let opts_priv = ScanOptions {
+            include_private: true,
+            include_forks: false,
+            include_archived: false,
+            limit: 30,
+        };
+
+        // Populate 4 non-expired rows in EACH of the 4 pools under default limits.
+        {
+            let store = CacheStore::open(db_str, 86_400).unwrap();
+            for (idx, user) in ["p1", "p2", "p3", "p4"].iter().enumerate() {
+                let ts = now - 400 + (idx as i64) * 50;
+                let pub_lease = store.begin_scan(user, &CacheScope::Public, opts_pub);
+                store
+                    .set_profile_with_lease(&pub_lease, &sample_result(user, "public"), ts)
+                    .unwrap();
+                store
+                    .set_repo_with_lease(
+                        &pub_lease,
+                        "repo",
+                        "sha",
+                        &CachedRepoScan {
+                            languages: BTreeMap::from([("Rust".to_string(), 100)]),
+                            technologies: vec!["axum".to_string()],
+                        },
+                        ts,
+                    )
+                    .unwrap();
+
+                let priv_scope = CacheScope::PrivateOwner((*user).to_string());
+                let priv_lease = store.begin_scan(user, &priv_scope, opts_priv);
+                store
+                    .set_profile_with_lease(&priv_lease, &sample_result(user, "private"), ts)
+                    .unwrap();
+                store
+                    .set_repo_with_lease(
+                        &priv_lease,
+                        "secret",
+                        "sha",
+                        &CachedRepoScan {
+                            languages: BTreeMap::from([("Rust".to_string(), 100)]),
+                            technologies: vec!["axum".to_string()],
+                        },
+                        ts,
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Reopen with stricter limits (max 2 rows per pool) -> startup MUST trim all 4 pools immediately.
+        let strict = CacheLimits {
+            max_public_profile_rows: 2,
+            max_public_profile_bytes: 1_000_000,
+            max_private_profile_rows: 2,
+            max_private_profile_bytes: 1_000_000,
+            max_public_repo_rows: 2,
+            max_public_repo_bytes: 1_000_000,
+            max_private_repo_rows: 2,
+            max_private_repo_bytes: 1_000_000,
+        };
+        let upgraded = CacheStore::open_with_limits(db_str, 86_400, strict).unwrap();
+
+        for oldest in ["p1", "p2"] {
+            assert!(
+                upgraded
+                    .get_profile(oldest, &CacheScope::Public, opts_pub, now)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                upgraded
+                    .get_repo(oldest, "repo", &CacheScope::Public, "sha", now)
+                    .unwrap()
+                    .is_none()
+            );
+            let priv_scope = CacheScope::PrivateOwner(oldest.to_string());
+            assert!(
+                upgraded
+                    .get_profile(oldest, &priv_scope, opts_priv, now)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                upgraded
+                    .get_repo(oldest, "secret", &priv_scope, "sha", now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for newest in ["p3", "p4"] {
+            assert!(
+                upgraded
+                    .get_profile(newest, &CacheScope::Public, opts_pub, now)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                upgraded
+                    .get_repo(newest, "repo", &CacheScope::Public, "sha", now)
+                    .unwrap()
+                    .is_some()
+            );
+            let priv_scope = CacheScope::PrivateOwner(newest.to_string());
+            assert!(
+                upgraded
+                    .get_profile(newest, &priv_scope, opts_priv, now)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                upgraded
+                    .get_repo(newest, "secret", &priv_scope, "sha", now)
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     #[test]

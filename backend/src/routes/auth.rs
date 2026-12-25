@@ -14,9 +14,9 @@ use crate::models::{PublicSessionUser, StoredSession};
 use crate::routes::AppState;
 use crate::routes::scan::rate_limited_response;
 use crate::session::{
-    OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, OAuthStatePayload, SESSION_COOKIE_NAME,
-    SESSION_TTL_SECS, build_clear_cookie, build_set_cookie, extract_cookie, random_hex_32,
-    sign_oauth_state, sign_session_token, verify_oauth_state, verify_session_token,
+    OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, OAuthStatePayload, PAT_SESSION_TTL_SECS,
+    SESSION_COOKIE_NAME, SESSION_TTL_SECS, build_clear_cookie, build_set_cookie, extract_cookie,
+    random_hex_32, sign_oauth_state, sign_session_token, verify_oauth_state, verify_session_token,
 };
 use crate::validation::{validate_return_to, validate_same_origin_post};
 
@@ -72,13 +72,29 @@ fn is_plaintext_non_loopback_url(raw: &str) -> bool {
     !is_loopback_host(rest)
 }
 
+fn github_api_transport_is_secure(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return true;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return is_loopback_host(trimmed);
+    }
+    false
+}
+
 fn token_transport_is_secure(
     state: &AppState,
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
 ) -> bool {
-    // Reject explicit plaintext non-loopback Origin/Referer even when COOKIE_SECURE=true
-    // so an operator accidentally exposing HTTP alongside HTTPS never accepts cleartext PATs.
+    // Reject explicit plaintext non-loopback Origin/Referer unconditionally.
     if headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -91,30 +107,25 @@ fn token_transport_is_secure(
         return false;
     }
 
+    // Derive HTTPS strictly from the trusted reverse proxy's appended X-Forwarded-Proto value
+    // (last entry in comma-separated list, matching right-to-left client_ip traversal) rather
+    // than COOKIE_SECURE or PUBLIC_BASE_URL, because the Axum listener itself speaks plain TCP.
     if peer_ip.is_some_and(|p| state.config.is_trusted_proxy_peer(p))
-        && let Some(proto) = headers
+        && headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-        && let Some(first) = proto.split(',').next()
-        && !first.trim().eq_ignore_ascii_case("https")
+            .and_then(|v| v.rsplit(',').next())
+            .is_some_and(|last| last.trim().eq_ignore_ascii_case("https"))
     {
-        let host_is_loopback = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(is_loopback_host);
-        if !host_is_loopback {
-            return false;
-        }
-    }
-
-    if state.config.cookie_secure_for(headers, peer_ip) {
         return true;
     }
+
+    let peer_is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .is_none_or(is_loopback_host);
-    is_loopback_host(&state.config.public_base_url) && host_ok
+    peer_is_loopback && is_loopback_host(&state.config.public_base_url) && host_ok
 }
 
 fn validate_pat_format(raw: &str) -> Result<&str, AppError> {
@@ -376,6 +387,12 @@ pub async fn connect_token(
     }
 
     let token = validate_pat_format(&payload.token)?;
+    if !github_api_transport_is_secure(&state.config.github_api_base) {
+        return Err(AppError::ServiceUnavailable(
+            "GitHub API upstream must use HTTPS before transmitting personal access tokens (plain HTTP is permitted only on localhost)."
+                .to_string(),
+        ));
+    }
 
     let user_info = state.github.get_authenticated_user(token).await?;
     if user_info.has_disallowed_pat_scopes() {
@@ -387,7 +404,7 @@ pub async fn connect_token(
 
     let now_secs = Utc::now().timestamp();
     let session_id = random_hex_32()?;
-    let expires_at = now_secs + SESSION_TTL_SECS;
+    let expires_at = now_secs + PAT_SESSION_TTL_SECS;
     let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
 
     let stored = StoredSession {
@@ -398,13 +415,13 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    state.cache.save_session(&stored, now_secs)?;
+    state.cache.save_pat_session(&stored, now_secs)?;
 
     let secure = state.config.cookie_secure_for(&headers, peer_ip);
     let session_cookie = build_set_cookie(
         SESSION_COOKIE_NAME,
         &signed_session,
-        SESSION_TTL_SECS,
+        PAT_SESSION_TTL_SECS,
         secure,
     );
 

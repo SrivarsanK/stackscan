@@ -473,8 +473,18 @@ async fn scan_single_repo(
     }
 
     // Full scans strictly report technologies detected from repository tree, manifests, and
-    // measured languages (topics are used only in rate-limit degraded metadata fallback).
-    let technologies = detect_technologies(&tree_paths, &manifests, &languages);
+    // measured languages; degraded repos also merge metadata/topic signals for consistency
+    // with metadata-only fallback (and are never written to repo_cache).
+    let mut tech_set: BTreeSet<String> = detect_technologies(&tree_paths, &manifests, &languages)
+        .into_iter()
+        .collect();
+    if repo_degraded {
+        tech_set.extend(detect_technologies_from_metadata(
+            repo.language.as_deref(),
+            &repo.topics,
+        ));
+    }
+    let technologies: Vec<String> = tech_set.into_iter().collect();
 
     if fetch_error.is_none() && !repo_degraded {
         let store_ts = Utc::now().timestamp();

@@ -1854,6 +1854,7 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
     mixed_cfg.cookie_secure = Some(true);
     let (mixed_app, _) = build_test_app(mixed_cfg, Arc::clone(&mock));
     let cleartext_origin_rejected = mixed_app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1867,6 +1868,78 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .await
         .unwrap();
     assert_eq!(cleartext_origin_rejected.status(), StatusCode::BAD_REQUEST);
+
+    // Plaintext non-browser request with Sec-Fetch-Site only (no Origin/Referer) under
+    // COOKIE_SECURE=true from an untrusted peer MUST also be rejected with 400.
+    let mut no_origin_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/token")
+        .header(header::HOST, "mixed.example.com")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"token":"ghp_readonly_cleartext_12345"}"#))
+        .unwrap();
+    no_origin_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 22], 54321))));
+    let no_origin_rejected = mixed_app.oneshot(no_origin_req).await.unwrap();
+    assert_eq!(no_origin_rejected.status(), StatusCode::BAD_REQUEST);
+
+    // Trusted proxy appending X-Forwarded-Proto: https succeeds, while spoofed leading https
+    // followed by proxy-appended http ("https, http") is rejected with 400.
+    let mut proxy_cfg = test_config(4, 100);
+    proxy_cfg.public_base_url = "https://proxy.example.com".to_string();
+    proxy_cfg.trust_proxy = true;
+    let (proxy_app, _) = build_test_app(proxy_cfg, Arc::clone(&mock));
+
+    let mut spoofed_xfp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/token")
+        .header(header::HOST, "proxy.example.com")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-proto", "https, http")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"token":"ghp_readonly_proxy_12345"}"#))
+        .unwrap();
+    spoofed_xfp_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 5], 44321))));
+    let spoofed_xfp_resp = proxy_app.clone().oneshot(spoofed_xfp_req).await.unwrap();
+    assert_eq!(spoofed_xfp_resp.status(), StatusCode::BAD_REQUEST);
+
+    let mut valid_xfp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/token")
+        .header(header::HOST, "proxy.example.com")
+        .header(header::ORIGIN, "https://proxy.example.com")
+        .header("x-forwarded-proto", "https")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"token":"ghp_readonly_proxy_12345"}"#))
+        .unwrap();
+    valid_xfp_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 5], 44322))));
+    let valid_xfp_resp = proxy_app.oneshot(valid_xfp_req).await.unwrap();
+    assert_eq!(valid_xfp_resp.status(), StatusCode::OK);
+
+    // Non-loopback plaintext HTTP GITHUB_API_BASE override is rejected BEFORE transmitting PAT.
+    let mut bad_upstream_cfg = test_config(4, 100);
+    bad_upstream_cfg.github_api_base = "http://api.insecure.example".to_string();
+    let (bad_upstream_app, _) = build_test_app(bad_upstream_cfg, Arc::clone(&mock));
+    let bad_upstream_resp = bad_upstream_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/token")
+                .header(header::HOST, "localhost:8080")
+                .header(header::ORIGIN, "http://localhost:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"ghp_readonly_upstream_12345"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_upstream_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -2178,6 +2251,40 @@ async fn degraded_publication_does_not_block_inflight_full_scan_and_topics_refre
         "full scans must rely on repository inspection/languages rather than unverified topics"
     );
 
+    // Manifest-degraded full-path repo (lang+tree reserved at 14->12, manifest reservation fails)
+    // merges topic metadata consistently with metadata-only fallback without writing repo_cache.
+    let deg_mock = Arc::new(MockGitHub::new(1, 0));
+    deg_mock
+        .anon_rate_limit_remaining
+        .store(14, Ordering::SeqCst);
+    *deg_mock.topics_override.lock().unwrap() = Some(vec!["django".to_string()]);
+    let (deg_app, _) = build_test_app(test_config(2, 100), Arc::clone(&deg_mock));
+    let deg_scan = deg_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan?username=manifestdeg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let deg_sse = body_text(deg_scan).await;
+    assert!(deg_sse.contains("event: done"));
+    assert_eq!(deg_mock.tree_fetch_calls.load(Ordering::SeqCst), 1);
+    let deg_prof = deg_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/profile/manifestdeg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let deg_json: Value = serde_json::from_str(&body_text(deg_prof).await).unwrap();
+    assert_eq!(deg_json["degraded"], true);
+    assert_eq!(deg_json["technologies"]["django"], 1);
+
     // 3. Generic 403 Forbidden (permission denial) is NOT converted into a degraded success
     mock.forbidden_tree_fetch.store(true, Ordering::SeqCst);
     let perm_scan = app
@@ -2336,6 +2443,7 @@ async fn degraded_memory_cache_isolates_public_and_private_pools_and_never_persi
         max_public_repo_bytes: 1024 * 1024,
         max_private_repo_rows: 10,
         max_private_repo_bytes: 1024 * 1024,
+        max_pat_sessions: 256,
     };
     let store = CacheStore::open_with_limits(db_str, 3600, limits).unwrap();
     let opts = ScanOptions::canonical_badge();

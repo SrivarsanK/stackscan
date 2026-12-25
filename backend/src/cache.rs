@@ -153,6 +153,7 @@ pub struct CacheLimits {
     pub max_public_repo_bytes: u64,
     pub max_private_repo_rows: usize,
     pub max_private_repo_bytes: u64,
+    pub max_pat_sessions: usize,
 }
 
 impl Default for CacheLimits {
@@ -169,6 +170,9 @@ impl Default for CacheLimits {
             max_public_repo_bytes: 12 * 1024 * 1024,
             max_private_repo_rows: 2_000,
             max_private_repo_bytes: 4 * 1024 * 1024,
+            // Hard cap on public PAT-backed sessions isolated from OAuth sessions so repeated
+            // PAT submissions can never exhaust persistent SQLite storage needed for OAuth.
+            max_pat_sessions: 256,
         }
     }
 }
@@ -310,7 +314,8 @@ impl CacheStore {
                avatar_url TEXT NOT NULL,
                has_private_scope INTEGER NOT NULL,
                access_token TEXT NOT NULL,
-               expires_at INTEGER NOT NULL
+               expires_at INTEGER NOT NULL,
+               session_kind TEXT NOT NULL DEFAULT 'oauth'
              );
 
              DROP TABLE IF EXISTS profile_invalidations;
@@ -355,13 +360,45 @@ impl CacheStore {
             .map_err(|e| AppError::Internal(format!("failed to migrate profile_cache: {e}")))?;
         }
 
+        // Upgrade pre-existing local SQLite databases that lack session_kind (defaults to 'oauth'
+        // for full forward and rollback compatibility).
+        let mut has_session_kind_col = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)").map_err(|e| {
+                AppError::Internal(format!("failed to inspect sessions schema: {e}"))
+            })?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| AppError::Internal(format!("failed to read sessions schema: {e}")))?;
+            for col in cols {
+                if col
+                    .map_err(|e| AppError::Internal(format!("schema column error: {e}")))?
+                    .eq_ignore_ascii_case("session_kind")
+                {
+                    has_session_kind_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_session_kind_col {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'oauth'",
+                [],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to migrate sessions: {e}")))?;
+        }
+
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_profile_cache_eviction
                ON profile_cache(scanned_at, generation);
              CREATE INDEX IF NOT EXISTS idx_profile_cache_public_eviction
                ON profile_cache(scanned_at, generation) WHERE scope = 'public';
              CREATE INDEX IF NOT EXISTS idx_profile_cache_private_eviction
-               ON profile_cache(scanned_at, generation) WHERE scope != 'public';",
+               ON profile_cache(scanned_at, generation) WHERE scope != 'public';
+             CREATE INDEX IF NOT EXISTS idx_sessions_pat_eviction
+               ON sessions(expires_at) WHERE session_kind = 'pat';
+             CREATE INDEX IF NOT EXISTS idx_sessions_pat_login
+               ON sessions(lower(login)) WHERE session_kind = 'pat';",
         )
         .map_err(|e| AppError::Internal(format!("failed to index profile_cache: {e}")))?;
 
@@ -402,6 +439,7 @@ impl CacheStore {
                 let (max_r_rows, max_r_bytes) = limits.repo_pool(is_public);
                 rebalance_repo_pool(&tx, is_public, max_r_rows, max_r_bytes)?;
             }
+            rebalance_pat_sessions(&tx, limits.max_pat_sessions)?;
             tx.commit().map_err(|e| {
                 AppError::Internal(format!("failed to commit startup rebalance tx: {e}"))
             })?;
@@ -1129,14 +1167,15 @@ impl CacheStore {
         )
         .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
         tx.execute(
-            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at, session_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'oauth')
              ON CONFLICT(session_id) DO UPDATE SET
                login = excluded.login,
                avatar_url = excluded.avatar_url,
                has_private_scope = excluded.has_private_scope,
                access_token = excluded.access_token,
-               expires_at = excluded.expires_at",
+               expires_at = excluded.expires_at,
+               session_kind = 'oauth'",
             params![
                 session.session_id,
                 session.login,
@@ -1149,6 +1188,51 @@ impl CacheStore {
         .map_err(|e| AppError::Internal(format!("failed to store session: {e}")))?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("failed to commit session tx: {e}")))?;
+        Ok(())
+    }
+
+    /// Stores a public PAT-backed session in an isolated, bounded SQLite pool.
+    /// Replaces any prior PAT row for the same GitHub login (preventing duplicate/unclaimed
+    /// PAT accumulation across lost responses or racing signed-out submissions) and enforces
+    /// `limits.max_pat_sessions` without ever touching or evicting OAuth sessions.
+    pub fn save_pat_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(format!("failed to begin PAT session tx: {e}")))?;
+        let expired_deleted = tx
+            .execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
+        let replaced_deleted = tx
+            .execute(
+                "DELETE FROM sessions WHERE session_kind = 'pat' AND lower(login) = lower(?1)",
+                params![session.login],
+            )
+            .map_err(|e| AppError::Internal(format!("failed to replace prior PAT session: {e}")))?;
+        tx.execute(
+            "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at, session_kind)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, 'pat')",
+            params![
+                session.session_id,
+                session.login,
+                session.avatar_url,
+                session.access_token,
+                session.expires_at
+            ],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to store PAT session: {e}")))?;
+        let evicted = rebalance_pat_sessions(&tx, self.limits.max_pat_sessions)?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("failed to commit PAT session tx: {e}")))?;
+        if expired_deleted > 0 || replaced_deleted > 0 || evicted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum(8);");
+        }
         Ok(())
     }
 
@@ -1216,6 +1300,38 @@ impl CacheStore {
         .map_err(|e| AppError::Internal(format!("failed to delete session: {e}")))?;
         Ok(())
     }
+}
+
+fn rebalance_pat_sessions(
+    tx: &Transaction<'_>,
+    max_pat_sessions: usize,
+) -> Result<usize, AppError> {
+    let cap = max_pat_sessions.max(1);
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_kind = 'pat'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| AppError::Internal(format!("failed to count PAT sessions: {e}")))?;
+    let excess = usize::try_from(count.max(0))
+        .unwrap_or(usize::MAX)
+        .saturating_sub(cap);
+    if excess == 0 {
+        return Ok(0);
+    }
+    let deleted = tx
+        .execute(
+            "DELETE FROM sessions WHERE session_id IN (
+               SELECT session_id FROM sessions
+               WHERE session_kind = 'pat'
+               ORDER BY expires_at ASC, rowid ASC
+               LIMIT ?1
+             )",
+            params![excess as i64],
+        )
+        .map_err(|e| AppError::Internal(format!("failed to evict excess PAT sessions: {e}")))?;
+    Ok(deleted)
 }
 
 fn rebalance_profile_pool(
@@ -1634,6 +1750,7 @@ mod tests {
             max_public_repo_bytes: 512,
             max_private_repo_rows: 2,
             max_private_repo_bytes: 512,
+            max_pat_sessions: 256,
         };
         let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
         let opts = ScanOptions {
@@ -1991,6 +2108,7 @@ mod tests {
             max_public_repo_bytes: 1_000_000,
             max_private_repo_rows: 2,
             max_private_repo_bytes: 1_000_000,
+            max_pat_sessions: 256,
         };
         let upgraded = CacheStore::open_with_limits(db_str, 86_400, strict).unwrap();
 
@@ -2079,5 +2197,94 @@ mod tests {
 
         let (p, r) = store.purge_expired_cache(200).unwrap();
         assert_eq!((p, r), (1, 1));
+    }
+
+    #[test]
+    fn pat_sessions_are_deduplicated_and_bounded_independently_of_oauth() {
+        let limits = CacheLimits {
+            max_pat_sessions: 2,
+            ..CacheLimits::default()
+        };
+        let store = CacheStore::open_with_limits(":memory:", 3600, limits).unwrap();
+        let now = 1_000;
+
+        // OAuth session must never be touched or evicted by PAT writes.
+        store
+            .save_session(
+                &StoredSession {
+                    session_id: "oauth_alice".to_string(),
+                    login: "alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: true,
+                    access_token: "gho_oauth".to_string(),
+                    expires_at: now + 3600,
+                },
+                now,
+            )
+            .unwrap();
+
+        // Repeated signed-out PAT submissions for same login keep strictly 1 PAT row.
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_alice_1".to_string(),
+                    login: "Alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_one".to_string(),
+                    expires_at: now + 100,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_alice_2".to_string(),
+                    login: "alice".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_two".to_string(),
+                    expires_at: now + 200,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(store.get_session("pat_alice_1", now).unwrap().is_none());
+        assert!(store.get_session("pat_alice_2", now).unwrap().is_some());
+        assert!(store.get_session("oauth_alice", now).unwrap().is_some());
+
+        // Reaching max_pat_sessions = 2 evicts only the oldest PAT session, keeping OAuth intact.
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_bob".to_string(),
+                    login: "bob".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_bob".to_string(),
+                    expires_at: now + 300,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .save_pat_session(
+                &StoredSession {
+                    session_id: "pat_carol".to_string(),
+                    login: "carol".to_string(),
+                    avatar_url: String::new(),
+                    has_private_scope: false,
+                    access_token: "ghp_carol".to_string(),
+                    expires_at: now + 400,
+                },
+                now,
+            )
+            .unwrap();
+
+        assert!(store.get_session("pat_alice_2", now).unwrap().is_none());
+        assert!(store.get_session("pat_bob", now).unwrap().is_some());
+        assert!(store.get_session("pat_carol", now).unwrap().is_some());
+        assert!(store.get_session("oauth_alice", now).unwrap().is_some());
     }
 }

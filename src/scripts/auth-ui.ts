@@ -111,6 +111,30 @@ function reloadCurrentWithRefresh(): void {
   window.location.href = `${next.pathname}${next.search}`;
 }
 
+function applyAuthState(authData: AuthMeResponse): void {
+  authStateVersion += 1;
+  window.__stackscanAuth = authData;
+  renderNavbarAuthSlot(authData);
+  window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
+  void refreshRateLimit();
+}
+
+async function reconcileAuthStateFromServer(): Promise<void> {
+  const versionBefore = authStateVersion;
+  try {
+    const res = await fetch('/api/auth/me', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (!res.ok || versionBefore !== authStateVersion) return;
+    const data = (await res.json()) as AuthMeResponse;
+    if (versionBefore !== authStateVersion) return;
+    applyAuthState(data);
+  } catch {
+    // Ignore transient reconcile network failures
+  }
+}
+
 export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
   if (window.__stackscanAuth?.authenticated) {
     return;
@@ -496,6 +520,7 @@ function ensureDrawerWired(): void {
     submitBtn.textContent = 'Validating with GitHub...';
 
     const runSubmit = async (): Promise<void> => {
+      let responseCommitted = false;
       try {
         const res = await fetch('/api/auth/token', {
           method: 'POST',
@@ -504,12 +529,18 @@ function ensureDrawerWired(): void {
           body: JSON.stringify({ token }),
           signal: abortController.signal,
         });
+        if (res.ok) {
+          responseCommitted = true;
+        }
 
         const body = (await res.json().catch(() => ({}))) as Partial<AuthMeResponse> & {
           error?: string;
         };
 
         if (abortController.signal.aborted || submitInstance !== drawerInstanceSeq) {
+          if (responseCommitted) {
+            void reconcileAuthStateFromServer();
+          }
           return;
         }
 
@@ -527,11 +558,7 @@ function ensureDrawerWired(): void {
           token_auth_enabled: true,
           user: body.user,
         };
-        authStateVersion += 1;
-        window.__stackscanAuth = authData;
-        renderNavbarAuthSlot(authData);
-        window.dispatchEvent(new CustomEvent('stackscan:auth', { detail: authData }));
-        void refreshRateLimit();
+        applyAuthState(authData);
 
         if (tokenSubmitAbortController === abortController) {
           tokenSubmitAbortController = null;
@@ -545,7 +572,11 @@ function ensureDrawerWired(): void {
           reloadCurrentWithRefresh();
         }
       } catch {
-        if (!abortController.signal.aborted && submitInstance === drawerInstanceSeq) {
+        if (abortController.signal.aborted) {
+          // If the user closed the drawer right as response headers set a session cookie,
+          // reconcile navbar auth state from /api/auth/me without touching drawer controls.
+          void reconcileAuthStateFromServer();
+        } else if (submitInstance === drawerInstanceSeq) {
           errorBox.textContent = 'Network error while connecting token. Please retry.';
           errorBox.style.display = 'block';
         }

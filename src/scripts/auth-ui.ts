@@ -46,6 +46,7 @@ let drawerInitialized = false;
 let authStateVersion = 0;
 let rateLimitRequestSeq = 0;
 let drawerInstanceSeq = 0;
+let tokenSubmissionPending = false;
 
 function withRefreshParam(relativePath: string): string {
   const parsed = new URL(relativePath, window.location.origin);
@@ -158,8 +159,10 @@ export function openTokenDrawer(options: TokenDrawerOptions = {}): void {
   if (toggleBtn) toggleBtn.textContent = 'Show';
   const submitBtn = document.getElementById('token-drawer-submit') as HTMLButtonElement | null;
   if (submitBtn) {
-    submitBtn.disabled = false;
-    submitBtn.textContent = 'Connect & Unlock 5,000 req/hr';
+    submitBtn.disabled = tokenSubmissionPending;
+    submitBtn.textContent = tokenSubmissionPending
+      ? 'Validating with GitHub...'
+      : 'Connect & Unlock 5,000 req/hr';
   }
 
   backdrop.classList.add('open');
@@ -453,7 +456,7 @@ function ensureDrawerWired(): void {
 
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!input || !submitBtn || !errorBox) return;
+    if (!input || !submitBtn || !errorBox || tokenSubmissionPending) return;
 
     const token = input.value.trim();
     if (!token) {
@@ -465,10 +468,10 @@ function ensureDrawerWired(): void {
     const submitInstance = drawerInstanceSeq;
     const submitOptions = { ...activeDrawerOptions };
 
+    tokenSubmissionPending = true;
     errorBox.textContent = '';
     errorBox.style.display = 'none';
     submitBtn.disabled = true;
-    const originalLabel = submitBtn.textContent;
     submitBtn.textContent = 'Validating with GitHub...';
 
     try {
@@ -489,8 +492,6 @@ function ensureDrawerWired(): void {
             body.error ??
             'Could not validate this token with GitHub. Check that it is active and public read-only.';
           errorBox.style.display = 'block';
-          submitBtn.disabled = false;
-          submitBtn.textContent = originalLabel;
         }
         return;
       }
@@ -513,8 +514,6 @@ function ensureDrawerWired(): void {
 
       input.value = '';
       closeTokenDrawer();
-      submitBtn.disabled = false;
-      submitBtn.textContent = originalLabel;
 
       if (submitOptions.onSuccess) {
         submitOptions.onSuccess(authData);
@@ -525,9 +524,11 @@ function ensureDrawerWired(): void {
       if (submitInstance === drawerInstanceSeq) {
         errorBox.textContent = 'Network error while connecting token. Please retry.';
         errorBox.style.display = 'block';
-        submitBtn.disabled = false;
-        submitBtn.textContent = originalLabel;
       }
+    } finally {
+      tokenSubmissionPending = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Connect & Unlock 5,000 req/hr';
     }
   });
 }

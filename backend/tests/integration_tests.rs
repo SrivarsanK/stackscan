@@ -1781,8 +1781,9 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .unwrap();
     assert_eq!(priv_scan.status(), StatusCode::FORBIDDEN);
 
-    // 4. Session rotation: connecting a new PAT revokes the previous session cookie
-    let rotate_resp = app
+    // 4. Issuing a new PAT session mints a distinct CSPRNG session while preserving any
+    //    prior session against interrupted responses until explicit Logout revokes it.
+    let second_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1796,9 +1797,9 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         )
         .await
         .unwrap();
-    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    assert_eq!(second_resp.status(), StatusCode::OK);
     let session_cookie_2 = extract_cookie_pair(
-        rotate_resp
+        second_resp
             .headers()
             .get(header::SET_COOKIE)
             .unwrap()
@@ -1807,21 +1808,8 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
     );
     assert_ne!(session_cookie_1, session_cookie_2);
 
-    let old_me = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/auth/me")
-                .header(header::COOKIE, &session_cookie_1)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let old_me_json: Value = serde_json::from_str(&body_text(old_me).await).unwrap();
-    assert_eq!(old_me_json["authenticated"], false);
-
     let new_me = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/auth/me")
@@ -1833,6 +1821,35 @@ async fn token_auth_sets_signed_httponly_cookie_rotates_session_and_isolates_pri
         .unwrap();
     let new_me_json: Value = serde_json::from_str(&body_text(new_me).await).unwrap();
     assert_eq!(new_me_json["authenticated"], true);
+
+    // Explicit same-origin POST logout deletes the active PAT session
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, &session_cookie_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    let after_logout = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::COOKIE, &session_cookie_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_logout_json: Value = serde_json::from_str(&body_text(after_logout).await).unwrap();
+    assert_eq!(after_logout_json["authenticated"], false);
 }
 
 #[tokio::test]
@@ -2377,4 +2394,28 @@ async fn degraded_memory_cache_isolates_public_and_private_pools_and_never_persi
             .is_none(),
         "degraded snapshots must not persist to SQLite across rollback/redeploy"
     );
+
+    // Overlapping degraded scans preserve monotonic generation order (gen 1 cannot overwrite gen 2)
+    let lease_older = reopened.begin_scan("orderuser", &CacheScope::Public, opts);
+    let lease_newer = reopened.begin_scan("orderuser", &CacheScope::Public, opts);
+    let mut newer_deg = make_degraded("orderuser", "public");
+    newer_deg.technologies.insert("nextjs".to_string(), 1);
+    let older_deg = make_degraded("orderuser", "public");
+
+    assert!(
+        reopened
+            .set_profile_with_lease(&lease_newer, &newer_deg, now + 20)
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .set_profile_with_lease(&lease_older, &older_deg, now + 25)
+            .unwrap(),
+        "older degraded scan must not overwrite newer degraded snapshot"
+    );
+    let stored_deg = reopened
+        .get_profile("orderuser", &CacheScope::Public, opts, now + 25)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_deg.technologies.get("nextjs"), Some(&1));
 }

@@ -296,10 +296,6 @@ pub async fn connect_token(
     }
 
     let now_secs = Utc::now().timestamp();
-    let old_session_id = extract_cookie(&headers, SESSION_COOKIE_NAME)
-        .and_then(|raw| verify_session_token(&state.config.session_secret, &raw, now_secs));
-
-    // Generate and sign replacement before mutating SQLite so failures keep any existing session intact.
     let session_id = random_hex_32()?;
     let expires_at = now_secs + SESSION_TTL_SECS;
     let signed_session = sign_session_token(&state.config.session_secret, &session_id, expires_at)?;
@@ -312,9 +308,9 @@ pub async fn connect_token(
         access_token: token.to_string(),
         expires_at,
     };
-    state
-        .cache
-        .replace_session(old_session_id.as_deref(), &stored, now_secs)?;
+    // Preserve any existing browser session row until explicit Logout so an interrupted response
+    // before Set-Cookie delivery never invalidates a working session (matching OAuth callback).
+    state.cache.save_session(&stored, now_secs)?;
 
     let peer_ip = connect_info.as_ref().map(|e| e.0.0.ip());
     let secure = state.config.cookie_secure_for(&headers, peer_ip);

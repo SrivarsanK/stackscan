@@ -22,6 +22,7 @@ struct DegradedEntry {
     result: ProfileScanResult,
     bytes: u64,
     scanned_at: i64,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -46,6 +47,13 @@ impl DegradedPool {
     ) -> bool {
         self.prune_expired(cutoff);
         if max_rows == 0 || entry.bytes > max_bytes {
+            return false;
+        }
+        // Preserve monotonic generation order between overlapping degraded scans without
+        // advancing the full-scan `variant_min_gen` fence.
+        if let Some(prev) = self.entries.get(&key)
+            && entry.generation < prev.generation
+        {
             return false;
         }
         if let Some(prev) = self.entries.remove(&key) {
@@ -697,6 +705,7 @@ impl CacheStore {
                     result: result.clone(),
                     bytes: new_bytes,
                     scanned_at: now_secs,
+                    generation: lease.generation,
                 },
                 max_deg_rows,
                 max_deg_bytes,
@@ -1107,17 +1116,6 @@ impl CacheStore {
     }
 
     pub fn save_session(&self, session: &StoredSession, now_secs: i64) -> Result<(), AppError> {
-        self.replace_session(None, session, now_secs)
-    }
-
-    /// Atomically purges expired sessions, deletes an optional prior session ID, and persists
-    /// the replacement session in a single SQLite transaction so a failure preserves the existing session.
-    pub fn replace_session(
-        &self,
-        old_session_id: Option<&str>,
-        session: &StoredSession,
-        now_secs: i64,
-    ) -> Result<(), AppError> {
         let mut conn = self
             .conn
             .lock()
@@ -1130,13 +1128,6 @@ impl CacheStore {
             params![now_secs],
         )
         .map_err(|e| AppError::Internal(format!("failed to purge expired sessions: {e}")))?;
-        if let Some(old_id) = old_session_id {
-            tx.execute(
-                "DELETE FROM sessions WHERE session_id = ?1",
-                params![old_id],
-            )
-            .map_err(|e| AppError::Internal(format!("failed to delete previous session: {e}")))?;
-        }
         tx.execute(
             "INSERT INTO sessions (session_id, login, avatar_url, has_private_scope, access_token, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)

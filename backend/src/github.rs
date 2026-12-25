@@ -47,17 +47,7 @@ impl OAuthUserInfo {
 
 #[must_use]
 pub fn is_readonly_pat_scope(scope: &str) -> bool {
-    matches!(
-        scope.trim().to_ascii_lowercase().as_str(),
-        "" | "read:user"
-            | "user:email"
-            | "read:org"
-            | "read:packages"
-            | "read:project"
-            | "read:gpg_key"
-            | "read:ssh_signing_key"
-            | "read:discussion"
-    )
+    matches!(scope.trim().to_ascii_lowercase().as_str(), "" | "read:user")
 }
 
 #[async_trait]
@@ -834,6 +824,22 @@ mod tests {
             scopes: Some(vec!["user:follow".to_string()]),
         };
         assert!(follow_scope.has_disallowed_pat_scopes());
+
+        let extra_org_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["read:org".to_string()]),
+        };
+        assert!(extra_org_scope.has_disallowed_pat_scopes());
+
+        let extra_email_scope = OAuthUserInfo {
+            login: "alice".to_string(),
+            avatar_url: String::new(),
+            has_private_scope: false,
+            scopes: Some(vec!["user:email".to_string()]),
+        };
+        assert!(extra_email_scope.has_disallowed_pat_scopes());
 
         // Distinguish rate-limit 403 (primary, Retry-After, and secondary body message) from permission 403
         let mut rl_headers = header::HeaderMap::new();

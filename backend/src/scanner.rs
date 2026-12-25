@@ -403,7 +403,15 @@ async fn scan_single_repo(
         Ok(l) => l,
         Err(AppError::RateLimited(_)) => {
             budget.mark_degraded();
-            return metadata_only_repo_scan(repo, None);
+            let mut degraded_repo = metadata_only_repo_scan(repo, None);
+            // Never mask an independent non-rate-limit error (e.g. 403 permission denial)
+            // returned by the concurrent tree request as a quota-only degraded scan.
+            if let Err(tree_err) = tree_res
+                && !matches!(tree_err, AppError::RateLimited(_))
+            {
+                degraded_repo.error = Some(tree_err.public_message());
+            }
+            return degraded_repo;
         }
         Err(err) => {
             return ScannedRepo {
